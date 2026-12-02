@@ -287,7 +287,7 @@ Linux 为 `~/.config/<editor>/User/globalStorage`（或 `$XDG_CONFIG_HOME/…`�
 | Claude | Claude 套餐的用量窗口，来自 Claude Code 的登录 |
 | Cursor | Cursor 套餐用量，来自 Cursor 应用登录 |
 | GitHub Copilot | Copilot 用量，来自 Copilot 登录 |
-| Antigravity | Gemini 套餐用量窗口，来自桌面应用、agy CLI 或 T3 Code 的登录 |
+| Antigravity | Gemini 套餐用量窗口，来自 agy CLI 自身的 `/usage` 命令 |
 | GLM | Z.ai / BigModel Coding Plan 限额，来自 `Z_AI_API_KEY` 或 `BIGMODEL_API_KEY` |
 | Trae（CN / Global） | Trae 套餐用量，来自应用登录 |
 | WorkBuddy | WorkBuddy 套餐用量，来自应用登录 |

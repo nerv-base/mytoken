@@ -308,7 +308,7 @@ login, and it never derives a quota from local usage.
 | Claude | Claude plan usage windows, from the Claude Code sign-in |
 | Cursor | Cursor plan usage, from the Cursor app login |
 | GitHub Copilot | Copilot usage, from the Copilot sign-in |
-| Antigravity | Gemini plan usage windows, from the desktop app, agy CLI or T3 Code sign-in |
+| Antigravity | Gemini plan usage windows, from the agy CLI's own `/usage` command |
 | GLM | Z.ai / BigModel Coding Plan limits, from `Z_AI_API_KEY` or `BIGMODEL_API_KEY` |
 | Trae (CN / Global) | Trae plan usage, from the app login |
 | WorkBuddy | WorkBuddy plan usage, from the app login |
