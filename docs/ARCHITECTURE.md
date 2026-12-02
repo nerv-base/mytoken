@@ -365,9 +365,10 @@ type Provider interface {
   Codex reads its existing `$CODEX_HOME/auth.json` (default `~/.codex`) and calls the ChatGPT
   backend usage endpoint; DeepSeek reads its Harness credential or `DEEPSEEK_API_KEY` and calls the
   balance endpoint. ZCode unseals the token the ZCode app stores in `~/.zcode/v2/credentials.json`
-  and calls the ZCode gateway's plan-balance endpoint. Antigravity queries the desktop app's local
-  language server when it is running, otherwise falls back to the agy or T3 Code OAuth token and
-  Cloud Code's `retrieveUserQuotaSummary`. No provider refreshes or rewrites a stored login.
+  and calls the ZCode gateway's plan-balance endpoint. Antigravity runs the agy CLI's read-only
+  `/usage` slash command. It never calls Cloud Code's internal quota endpoint or reads the OAuth
+  token: Google has warned that those calls can get an account flagged. No provider refreshes or
+  rewrites a stored login.
 - The UI only shows a quota card for a provider whose credential was detected. There is no
   separate consent step, and no credential is copied into the index.
 

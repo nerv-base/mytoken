@@ -1,31 +1,26 @@
 // Package antigravity reports the Gemini plan quota of Antigravity.
 //
-// Antigravity serves Gemini through Google Cloud Code and exposes the same
-// quota groups its UI shows through retrieveUserQuotaSummary. The endpoint is
-// sensitive to the User-Agent: only Antigravity's own hub User-Agent returns
-// the "Gemini Models" group.
+// The reading comes from the CLI's own read-only slash command:
 //
-// Credentials are read, never refreshed or persisted, from the first usable
-// source:
+//	agy -p /usage --output-format json
 //
-//   - the running Antigravity desktop language server, discovered through
-//     ~/.gemini/antigravity/daemon/hub_*.json (no token needed);
-//   - the agy CLI sign-in in the login Keychain (macOS);
-//   - the token T3 Code saved under providers/antigravity/<instance>/antigravity-acp.
-//
-// An expired token is reported as token_expired; the owning tool is expected
-// to refresh it on its next run.
+// That renders the same quota groups the product shows and does not start a
+// model turn. MyToken deliberately never calls Cloud Code's internal
+// retrieveUserQuotaSummary endpoint, never reads or refreshes the OAuth login,
+// and never impersonates the Antigravity hub client: Google has told third
+// party tools that those calls can get the user's account flagged. The CLI is
+// the official, supported surface.
 package antigravity
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,62 +30,44 @@ import (
 // ProviderID is the stable id used in settings keys and by the dashboard.
 const ProviderID = "antigravity"
 
-// BaseURL is the Cloud Code origin Antigravity's consumer accounts use.
-const BaseURL = "https://daily-cloudcode-pa.googleapis.com"
-
 const (
-	summaryPath  = "/v1internal:retrieveUserQuotaSummary"
-	maxBodyBytes = 64 << 10
-	// hubUserAgent is the User-Agent Antigravity's own hub sends. The quota
-	// endpoint returns the Gemini group only for this client identity.
-	hubUserAgent = "antigravity/hub/2.24.0 (aidev_client; os_type=%s; arch=%s; cl=963137146)"
+	// usagePrompt is a built-in read-only slash command; it performs no model
+	// turn and consumes no quota.
+	usagePrompt = "/usage"
+	// maxOutputBytes bounds one CLI response.
+	maxOutputBytes = 1 << 20
 )
+
+// CommandFunc runs the agy CLI and returns stdout and stderr. It is injectable
+// so tests never execute a real binary.
+type CommandFunc func(ctx context.Context, binary string, args ...string) (stdout, stderr []byte, err error)
 
 // Options configures a Provider. Every field is optional.
 type Options struct {
-	// Transport performs HTTP requests; defaults to plan.DefaultTransport.
-	Transport plan.Transport
-	// BaseURL overrides the Cloud Code origin (tests point it at a local server).
-	BaseURL string
-	// DaemonDir overrides the Antigravity desktop discovery directory.
-	DaemonDir string
-	// AgyDir overrides the agy CLI data directory.
+	// Binary overrides the agy executable; defaults to "agy" found on PATH or
+	// in the usual per-user install locations.
+	Binary string
+	// AgyDir overrides the agy CLI data directory used by Detect.
 	AgyDir string
-	// T3Roots override the T3 Code provider roots that hold Antigravity
-	// instances. The default is ~/.t3/{userdata,dev}/providers/antigravity,
-	// or the same below $T3CODE_HOME.
-	T3Roots []string
 	// Now is the clock; defaults to time.Now.
 	Now func() time.Time
-	// Getenv, Home and GOOS/GOARCH default to the process environment.
+	// Getenv and Home default to the process environment.
 	Getenv func(string) string
 	Home   string
-	GOOS   string
-	GOARCH string
-	// KeychainService and KeychainAccount override the Keychain item names.
-	KeychainService string
-	KeychainAccount string
-	// KeychainValue overrides the Keychain lookup with a raw item value
-	// (tests and explicit setups only). It is never persisted.
-	KeychainValue string
-	// KeychainLookup overrides the macOS `security` command (tests only).
-	KeychainLookup func(context.Context, string, string) (string, error)
+	// LookPath locates a binary; defaults to exec.LookPath.
+	LookPath func(string) (string, error)
+	// Command runs the binary; defaults to exec.CommandContext.
+	Command CommandFunc
 }
 
-// Provider reports Antigravity's Gemini quota.
+// Provider reports Antigravity's Gemini quota through the agy CLI.
 type Provider struct {
-	baseURL         string
-	daemonDir       string
-	agyDir          string
-	t3Roots         []string
-	transport       plan.Transport
-	now             func() time.Time
-	goos            string
-	goarch          string
-	keychainService string
-	keychainAccount string
-	keychainValue   string
-	keychainLookup  func(context.Context, string, string) (string, error)
+	binary   string
+	agyDir   string
+	now      func() time.Time
+	lookPath func(string) (string, error)
+	command  CommandFunc
+	home     string
 }
 
 // New returns the Antigravity provider.
@@ -107,59 +84,29 @@ func New(opts Options) *Provider {
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
-	goos := opts.GOOS
-	if goos == "" {
-		goos = runtime.GOOS
-	}
-	goarch := opts.GOARCH
-	if goarch == "" {
-		goarch = runtime.GOARCH
-	}
-	transport := opts.Transport
-	if transport == nil {
-		transport = plan.DefaultTransport()
-	}
-	daemonDir := opts.DaemonDir
-	if daemonDir == "" {
-		daemonDir = defaultDaemonDir(home, getenv)
+	binary := strings.TrimSpace(opts.Binary)
+	if binary == "" {
+		binary = "agy"
 	}
 	agyDir := opts.AgyDir
 	if agyDir == "" {
 		agyDir = defaultAgyDir(home, getenv)
 	}
-	roots := opts.T3Roots
-	if roots == nil {
-		roots = defaultT3Roots(home, getenv)
+	lookPath := opts.LookPath
+	if lookPath == nil {
+		lookPath = exec.LookPath
 	}
-	base := opts.BaseURL
-	if base == "" {
-		base = BaseURL
-	}
-	service := opts.KeychainService
-	if service == "" {
-		service = keychainService
-	}
-	account := opts.KeychainAccount
-	if account == "" {
-		account = keychainAccount
-	}
-	lookup := opts.KeychainLookup
-	if lookup == nil {
-		lookup = keychainPassword
+	command := opts.Command
+	if command == nil {
+		command = runCommand
 	}
 	return &Provider{
-		baseURL:         strings.TrimRight(base, "/"),
-		daemonDir:       daemonDir,
-		agyDir:          agyDir,
-		t3Roots:         append([]string(nil), roots...),
-		transport:       transport,
-		now:             now,
-		goos:            goos,
-		goarch:          goarch,
-		keychainService: service,
-		keychainAccount: account,
-		keychainValue:   opts.KeychainValue,
-		keychainLookup:  lookup,
+		binary:   binary,
+		agyDir:   agyDir,
+		now:      now,
+		lookPath: lookPath,
+		command:  command,
+		home:     home,
 	}
 }
 
@@ -169,108 +116,258 @@ func (p *Provider) ID() string { return ProviderID }
 // DisplayName implements plan.Provider.
 func (p *Provider) DisplayName() string { return "Antigravity" }
 
-// Detect reports whether any Antigravity usage source is present. It is local
-// and never invokes the Keychain.
+// Detect reports whether the agy CLI is installed and has been used on this
+// machine. It is local and never runs the CLI.
 func (p *Provider) Detect(context.Context) bool {
-	if len(p.daemonFiles()) > 0 {
-		return true
+	if _, ok := p.resolveBinary(); !ok {
+		return false
 	}
-	if fi, err := os.Stat(p.agyDir); err == nil && fi.IsDir() {
-		return true
-	}
-	return len(p.t3TokenFiles()) > 0
+	fi, err := os.Stat(p.agyDir)
+	return err == nil && fi.IsDir()
 }
 
-// Fetch reads the current Gemini quota. It prefers the running desktop app's
-// local language server, then falls back to a stored OAuth token.
+// Fetch runs the CLI's usage command and converts its output.
 func (p *Provider) Fetch(ctx context.Context) (plan.Snapshot, error) {
-	var daemonErr error
-	for _, file := range p.daemonFiles() {
-		snap, err := p.fetchDaemon(ctx, file)
-		if err == nil {
-			return snap, nil
-		}
-		daemonErr = err
-		break
+	binary, ok := p.resolveBinary()
+	if !ok {
+		return plan.Snapshot{}, plan.NewError(plan.ReasonNoCredentials, nil)
 	}
-
-	cred, credErr := p.credentials(ctx)
-	if credErr != nil {
-		if plan.IsReason(credErr, plan.ReasonNoCredentials) {
-			return plan.Snapshot{}, credErr
-		}
-		if daemonErr != nil {
-			return plan.Snapshot{}, daemonErr
-		}
-		return plan.Snapshot{}, credErr
-	}
-	if !cred.expiresAt.IsZero() && !p.now().Before(cred.expiresAt) {
-		return plan.Snapshot{}, plan.NewError(plan.ReasonTokenExpired, nil)
-	}
-	snap, err := p.fetchAPI(ctx, cred.token)
-	if err == nil {
-		return snap, nil
-	}
-	if daemonErr != nil && !plan.IsReason(err, plan.ReasonTokenExpired) {
-		return plan.Snapshot{}, daemonErr
-	}
-	return plan.Snapshot{}, err
-}
-
-func (p *Provider) userAgent() string {
-	return fmt.Sprintf(hubUserAgent, p.goos, p.goarch)
-}
-
-// fetchDaemon queries the desktop app's local language server. It needs the
-// CSRF token from the hub discovery file but no OAuth token.
-func (p *Provider) fetchDaemon(ctx context.Context, file string) (plan.Snapshot, error) {
-	raw, err := os.ReadFile(file)
+	stdout, stderr, err := p.command(ctx, binary, "-p", usagePrompt, "--output-format", "json")
 	if err != nil {
-		return plan.Snapshot{}, plan.NewError(plan.ReasonSourceUnreadable, err)
+		if ctx.Err() != nil {
+			return plan.Snapshot{}, plan.NewError(plan.ReasonCanceled, err)
+		}
+		// A failed run often still prints a structured status on stdout; use it
+		// when it names a cause.
+		if _, parseErr := parseUsageOutput(stdout); parseErr != nil && !plan.IsReason(parseErr, plan.ReasonMalformed) {
+			return plan.Snapshot{}, parseErr
+		}
+		return plan.Snapshot{}, classifyCommandError(stderr)
 	}
-	var info daemonInfo
-	if err := json.Unmarshal(raw, &info); err != nil {
-		return plan.Snapshot{}, plan.NewError(plan.ReasonSourceUnreadable, err)
-	}
-	if info.HTTPPort <= 0 || strings.TrimSpace(info.CSRF) == "" {
-		return plan.Snapshot{}, plan.NewError(plan.ReasonSourceUnreadable, nil)
-	}
-	target := fmt.Sprintf("http://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary", info.HTTPPort)
-	h := http.Header{}
-	h.Set("Content-Type", "application/json")
-	h.Set("x-codeium-csrf-token", info.CSRF)
-	body, err := plan.DoJSON(ctx, p.transport, http.MethodPost, target, h, []byte("{}"), maxBodyBytes)
+	reply, err := parseUsageOutput(stdout)
 	if err != nil {
 		return plan.Snapshot{}, err
 	}
-	var envelope struct {
-		Response *summaryReply `json:"response"`
-	}
-	if err := json.Unmarshal(body, &envelope); err == nil && envelope.Response != nil {
-		return p.snapshot(envelope.Response)
-	}
-	var reply summaryReply
-	if err := json.Unmarshal(body, &reply); err != nil {
-		return plan.Snapshot{}, plan.NewError(plan.ReasonMalformed, err)
-	}
-	return p.snapshot(&reply)
+	return p.snapshot(reply)
 }
 
-// fetchAPI asks Cloud Code directly with a stored OAuth access token.
-func (p *Provider) fetchAPI(ctx context.Context, token string) (plan.Snapshot, error) {
-	h := http.Header{}
-	h.Set("Authorization", "Bearer "+token)
-	h.Set("Content-Type", "application/json")
-	h.Set("User-Agent", p.userAgent())
-	body, err := plan.DoJSON(ctx, p.transport, http.MethodPost, p.baseURL+summaryPath, h, []byte("{}"), maxBodyBytes)
-	if err != nil {
-		return plan.Snapshot{}, err
+// runCommand executes one bounded CLI command.
+func runCommand(ctx context.Context, binary string, args ...string) ([]byte, []byte, error) {
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.WaitDelay = 2 * time.Second
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	out := []byte(stdout.String())
+	if len(out) > maxOutputBytes {
+		return nil, nil, fmt.Errorf("antigravity: output exceeds %d bytes", maxOutputBytes)
 	}
-	var reply summaryReply
-	if err := json.Unmarshal(body, &reply); err != nil {
-		return plan.Snapshot{}, plan.NewError(plan.ReasonMalformed, err)
+	return out, []byte(stderr.String()), err
+}
+
+// resolveBinary finds agy on PATH, then in the directories its installer uses.
+// A GUI app launched from Finder does not inherit the shell PATH, so the
+// per-user locations matter.
+func (p *Provider) resolveBinary() (string, bool) {
+	if strings.ContainsRune(p.binary, os.PathSeparator) || strings.Contains(p.binary, "/") {
+		if info, err := os.Stat(p.binary); err == nil && !info.IsDir() {
+			return p.binary, true
+		}
+		return "", false
 	}
-	return p.snapshot(&reply)
+	if path, err := p.lookPath(p.binary); err == nil && path != "" {
+		return path, true
+	}
+	names := []string{p.binary}
+	if filepath.Ext(p.binary) == "" {
+		names = append(names, p.binary+".exe")
+	}
+	for _, dir := range p.binaryDirs() {
+		for _, name := range names {
+			candidate := filepath.Join(dir, name)
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				return candidate, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (p *Provider) binaryDirs() []string {
+	dirs := []string{
+		filepath.Join(p.home, ".local", "bin"),
+		filepath.Join(p.home, "bin"),
+		"/usr/local/bin",
+		"/opt/homebrew/bin",
+	}
+	return dirs
+}
+
+// classifyCommandError maps a failed CLI run to a sanitized quota reason. The
+// CLI's stderr can contain a login URL, so it is inspected but never returned.
+func classifyCommandError(stderr []byte) error {
+	msg := strings.ToLower(string(stderr))
+	switch {
+	case strings.Contains(msg, "authentication"), strings.Contains(msg, "log in"),
+		strings.Contains(msg, "login"), strings.Contains(msg, "unauthorized"):
+		return plan.NewError(plan.ReasonNoCredentials, nil)
+	case strings.Contains(msg, "rate limit"), strings.Contains(msg, "too many requests"):
+		return plan.NewError(plan.ReasonRateLimited, nil)
+	case strings.Contains(msg, "not supported"), strings.Contains(msg, "unsupported"):
+		return plan.NewError(plan.ReasonUnsupported, nil)
+	default:
+		return plan.NewError(plan.ReasonSourceUnreadable, nil)
+	}
+}
+
+// cliEnvelope is the JSON shape of `agy -p /usage --output-format json`.
+type cliEnvelope struct {
+	Status   string `json:"status"`
+	Response string `json:"response"`
+	Error    string `json:"error"`
+	Command  struct {
+		Name string `json:"name"`
+		Data *struct {
+			Groups []cliGroup `json:"groups"`
+		} `json:"data"`
+	} `json:"command"`
+}
+
+type cliGroup struct {
+	Name        string      `json:"name"`
+	DisplayName string      `json:"display_name"`
+	Buckets     []cliBucket `json:"buckets"`
+}
+
+type cliBucket struct {
+	ID                string   `json:"id"`
+	BucketID          string   `json:"bucket_id"`
+	Name              string   `json:"name"`
+	DisplayName       string   `json:"display_name"`
+	Window            string   `json:"window"`
+	ResetTime         string   `json:"reset_time"`
+	RemainingFraction *float64 `json:"remaining_fraction"`
+}
+
+// parseUsageOutput accepts the structured command payload first and falls back
+// to the text table, which is what older CLI builds print.
+func parseUsageOutput(raw []byte) (*summaryReply, error) {
+	var env cliEnvelope
+	if err := json.Unmarshal(raw, &env); err == nil {
+		if env.Status != "" && !strings.EqualFold(env.Status, "SUCCESS") {
+			return nil, classifyStatusError(env.Error)
+		}
+		if env.Command.Data != nil && len(env.Command.Data.Groups) > 0 {
+			return env.reply(), nil
+		}
+		if strings.TrimSpace(env.Response) != "" {
+			if reply := parseUsageText(env.Response); reply != nil {
+				return reply, nil
+			}
+		}
+	}
+	if reply := parseUsageText(string(raw)); reply != nil {
+		return reply, nil
+	}
+	return nil, plan.NewError(plan.ReasonMalformed, nil)
+}
+
+func classifyStatusError(msg string) error {
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "authentication"), strings.Contains(lower, "login"):
+		return plan.NewError(plan.ReasonNoCredentials, nil)
+	case strings.Contains(lower, "rate limit"):
+		return plan.NewError(plan.ReasonRateLimited, nil)
+	case strings.Contains(lower, "unsupported"):
+		return plan.NewError(plan.ReasonUnsupported, nil)
+	default:
+		return plan.NewError(plan.ReasonNoData, nil)
+	}
+}
+
+// reply converts the CLI's group vocabulary into the shared reply shape.
+func (env cliEnvelope) reply() *summaryReply {
+	groups := make([]summaryGroup, 0, len(env.Command.Data.Groups))
+	for _, g := range env.Command.Data.Groups {
+		group := summaryGroup{DisplayName: firstNonEmpty(g.Name, g.DisplayName)}
+		for _, b := range g.Buckets {
+			group.Buckets = append(group.Buckets, summaryBucket{
+				BucketID:          firstNonEmpty(b.ID, b.BucketID, b.Name),
+				DisplayName:       firstNonEmpty(b.Name, b.DisplayName),
+				Window:            b.Window,
+				ResetTime:         b.ResetTime,
+				RemainingFraction: b.RemainingFraction,
+			})
+		}
+		groups = append(groups, group)
+	}
+	return &summaryReply{Groups: groups}
+}
+
+// parseUsageText reads the tab-separated table:
+//
+//	Gemini Models\tWeekly Limit Remaining\t75%\t2026-12-08T07:11:34Z
+func parseUsageText(text string) *summaryReply {
+	var groups []summaryGroup
+	byName := make(map[string]*summaryGroup)
+	for _, line := range strings.Split(text, "\n") {
+		fields := strings.Split(strings.TrimRight(line, "\r"), "\t")
+		if len(fields) < 4 {
+			continue
+		}
+		groupName := strings.TrimSpace(fields[0])
+		label := strings.TrimSpace(fields[1])
+		percent := strings.TrimSpace(fields[2])
+		reset := strings.TrimSpace(fields[3])
+		if groupName == "" || label == "" || !strings.HasSuffix(percent, "%") {
+			continue
+		}
+		remaining, err := strconv.ParseFloat(strings.TrimSuffix(percent, "%"), 64)
+		if err != nil {
+			continue
+		}
+		remaining /= 100
+		group := byName[groupName]
+		if group == nil {
+			groups = append(groups, summaryGroup{DisplayName: groupName})
+			group = &groups[len(groups)-1]
+			byName[groupName] = group
+		}
+		group.Buckets = append(group.Buckets, summaryBucket{
+			BucketID:          label,
+			DisplayName:       label,
+			Window:            windowFromLabel(label),
+			ResetTime:         reset,
+			RemainingFraction: &remaining,
+		})
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	return &summaryReply{Groups: groups}
+}
+
+func windowFromLabel(label string) string {
+	lower := strings.ToLower(label)
+	switch {
+	case strings.Contains(lower, "weekly"), strings.Contains(lower, "week"):
+		return "weekly"
+	case strings.Contains(lower, "five hour"), strings.Contains(lower, "5-hour"), strings.Contains(lower, "5h"):
+		return "5h"
+	default:
+		return ""
+	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 // snapshot keeps only the Gemini group; the same response also carries the
@@ -391,49 +488,6 @@ func parseInstant(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-type daemonInfo struct {
-	PID       int    `json:"pid"`
-	HTTPSPort int    `json:"httpsPort"`
-	HTTPPort  int    `json:"httpPort"`
-	LSVersion string `json:"lsVersion"`
-	CSRF      string `json:"csrfToken"`
-}
-
-// daemonFiles returns the live hub discovery files, newest first.
-func (p *Provider) daemonFiles() []string {
-	matches, err := filepath.Glob(filepath.Join(p.daemonDir, "hub_*.json"))
-	if err != nil {
-		return nil
-	}
-	sort.SliceStable(matches, func(i, j int) bool {
-		si, errI := os.Stat(matches[i])
-		sj, errJ := os.Stat(matches[j])
-		if errI != nil || errJ != nil {
-			return matches[i] < matches[j]
-		}
-		return si.ModTime().After(sj.ModTime())
-	})
-	return matches
-}
-
-// t3TokenFiles returns the antigravity-oauth-token files saved by T3 Code.
-func (p *Provider) t3TokenFiles() []string {
-	var files []string
-	for _, root := range p.t3Roots {
-		matches, err := filepath.Glob(filepath.Join(root, "*", "antigravity-acp", "antigravity-oauth-token"))
-		if err != nil {
-			continue
-		}
-		files = append(files, matches...)
-	}
-	sort.Strings(files)
-	return files
-}
-
-func defaultDaemonDir(home string, getenv func(string) string) string {
-	return filepath.Join(geminiBase(home, getenv), "antigravity", "daemon")
-}
-
 func defaultAgyDir(home string, getenv func(string) string) string {
 	return filepath.Join(geminiBase(home, getenv), "antigravity-cli")
 }
@@ -443,15 +497,4 @@ func geminiBase(home string, getenv func(string) string) string {
 		return base
 	}
 	return filepath.Join(home, ".gemini")
-}
-
-func defaultT3Roots(home string, getenv func(string) string) []string {
-	base := strings.TrimSpace(getenv("T3CODE_HOME"))
-	if base == "" {
-		base = filepath.Join(home, ".t3")
-	}
-	return []string{
-		filepath.Join(base, "userdata", "providers", "antigravity"),
-		filepath.Join(base, "dev", "providers", "antigravity"),
-	}
 }

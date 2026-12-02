@@ -2,15 +2,10 @@ package antigravity
 
 import (
 	"context"
-	"encoding/base64"
-	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
+	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -18,111 +13,70 @@ import (
 	"github.com/nerv-base/mytoken/internal/quota/plan"
 )
 
-const summaryFixture = `{"groups":[
-	{"displayName":"Gemini Models","description":"Gemini 4 Neon, Gemini 4 Carbon","buckets":[
-		{"bucketId":"gemini-weekly","displayName":"Weekly Limit Remaining","window":"weekly","resetTime":"2026-12-01T00:33:08Z","remainingFraction":0.5},
-		{"bucketId":"gemini-5h","displayName":"Five Hour Limit Remaining","window":"5h","resetTime":"2026-11-24T18:23:03Z","remainingFraction":0.25}
-	]},
-	{"displayName":"Claude and GPT models","buckets":[
-		{"bucketId":"3p-weekly","window":"weekly","remainingFraction":1},
-		{"bucketId":"3p-5h","window":"5h","remainingFraction":1}
-	]}
-]}`
+const usageJSON = `{
+  "conversation_id": "",
+  "status": "SUCCESS",
+  "response": "Gemini Models\tWeekly Limit Remaining\t50%\t2026-12-01T00:33:08Z\nGemini Models\tFive Hour Limit Remaining\t25%\t2026-11-24T18:23:03Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\n",
+  "command": {
+    "name": "usage",
+    "data": {
+      "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "description": "Models within this group: Gemini 4 Neon",
+          "buckets": [
+            {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-12-01T00:33:08Z"},
+            {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.25,"reset_time":"2026-11-24T18:23:03Z"}
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "buckets": [
+            {"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}
+          ]
+        }
+      ]
+    }
+  }
+}`
 
-func tokenJSON(token, expiry string) string {
-	return fmt.Sprintf(`{"auth_method":"consumer","id_token_email":"user@example.com","token":{"access_token":%q,"expiry":%q,"token_type":"Bearer","expires_in":3598}}`, token, expiry)
-}
+const usageText = "Gemini Models\tWeekly Limit Remaining\t50%\t2026-12-01T00:33:08Z\n" +
+	"Gemini Models\tFive Hour Limit Remaining\t25%\t2026-11-24T18:23:03Z\n" +
+	"Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
 
-func writeToken(t *testing.T, root, instance, body string) string {
+func cliProvider(t *testing.T, now time.Time, command CommandFunc) *Provider {
 	t.Helper()
-	path := filepath.Join(root, instance, "antigravity-acp", "antigravity-oauth-token")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("mkdir token dir: %v", err)
-	}
-	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-		t.Fatalf("write token: %v", err)
-	}
-	return path
-}
-
-func writeDaemon(t *testing.T, dir string, port int, csrf string) {
-	t.Helper()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatalf("mkdir daemon dir: %v", err)
-	}
-	body := fmt.Sprintf(`{"pid":1234,"httpsPort":%d,"httpPort":%d,"lsVersion":"2.34.0","csrfToken":%q}`, port+1, port, csrf)
-	if err := os.WriteFile(filepath.Join(dir, "hub_1234.json"), []byte(body), 0o600); err != nil {
-		t.Fatalf("write daemon file: %v", err)
-	}
-}
-
-func serverPort(t *testing.T, rawURL string) int {
-	t.Helper()
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		t.Fatalf("parse server URL: %v", err)
-	}
-	n, err := strconv.Atoi(u.Port())
-	if err != nil {
-		t.Fatalf("parse port: %v", err)
-	}
-	return n
-}
-
-func serveFixture(t *testing.T, reply string) *httptest.Server {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			t.Errorf("method = %s, want POST", r.Method)
-		}
-		if r.URL.Path != summaryPath && r.URL.Path != "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary" {
-			t.Errorf("path = %s", r.URL.Path)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, reply)
-	}))
-	t.Cleanup(srv.Close)
-	return srv
-}
-
-func TestFetchFromT3Token(t *testing.T) {
-	root := t.TempDir()
-	writeToken(t, root, "instance-a", tokenJSON("t3-access-token", "2026-11-25T01:00:00Z"))
-
-	var gotAuth, gotUA string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
-		gotUA = r.Header.Get("User-Agent")
-		if r.Method != http.MethodPost || r.URL.Path != summaryPath {
-			t.Errorf("request = %s %s", r.Method, r.URL.Path)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, summaryFixture)
-	}))
-	defer srv.Close()
-
-	now := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
-	p := New(Options{
-		Home:      t.TempDir(),
-		T3Roots:   []string{root},
-		Transport: srv.Client(),
-		BaseURL:   srv.URL,
-		Now:       func() time.Time { return now },
-		GOOS:      "linux",
-		GOARCH:    "amd64",
+	return New(Options{
+		Home: t.TempDir(),
+		Now:  func() time.Time { return now },
+		LookPath: func(string) (string, error) {
+			return "/opt/homebrew/bin/agy", nil
+		},
+		Command: command,
 	})
-	if !p.Detect(context.Background()) {
-		t.Fatal("Detect = false, want true")
-	}
+}
+
+func TestFetchFromCLI(t *testing.T) {
+	now := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	var gotBinary string
+	var gotArgs []string
+	p := cliProvider(t, now, func(_ context.Context, binary string, args ...string) ([]byte, []byte, error) {
+		gotBinary = binary
+		gotArgs = append([]string(nil), args...)
+		return []byte(usageJSON), nil, nil
+	})
+
 	snap, err := p.Fetch(context.Background())
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	if gotAuth != "Bearer t3-access-token" {
-		t.Errorf("Authorization = %q", gotAuth)
+	if gotBinary != "/opt/homebrew/bin/agy" {
+		t.Errorf("binary = %q", gotBinary)
 	}
-	if want := "antigravity/hub/2.24.0 (aidev_client; os_type=linux; arch=amd64; cl=963137146)"; gotUA != want {
-		t.Errorf("User-Agent = %q, want %q", gotUA, want)
+	wantArgs := []string{"-p", "/usage", "--output-format", "json"}
+	if !reflect.DeepEqual(gotArgs, wantArgs) {
+		t.Errorf("args = %v, want %v", gotArgs, wantArgs)
 	}
 	if snap.Provider != ProviderID || snap.Plan != "Gemini" || snap.Source != plan.SourceAPI {
 		t.Errorf("snapshot = %+v", snap)
@@ -134,11 +88,11 @@ func TestFetchFromT3Token(t *testing.T) {
 	if len(byName) != 2 {
 		t.Fatalf("windows = %+v, want 2", snap.Windows)
 	}
-	if got := byName["5h"].UsedPercent; got != 75 {
-		t.Errorf("5h UsedPercent = %v, want 75", got)
-	}
 	if got := byName["week"].UsedPercent; got != 50 {
 		t.Errorf("week UsedPercent = %v, want 50", got)
+	}
+	if got := byName["5h"].UsedPercent; got != 75 {
+		t.Errorf("5h UsedPercent = %v, want 75", got)
 	}
 	wantReset := time.Date(2026, 11, 24, 18, 23, 3, 0, time.UTC)
 	if !byName["5h"].ResetsAt.Equal(wantReset) {
@@ -146,111 +100,52 @@ func TestFetchFromT3Token(t *testing.T) {
 	}
 }
 
-func TestFetchFromDaemon(t *testing.T) {
-	home := t.TempDir()
-	daemonDir := filepath.Join(home, "daemon")
-
-	var gotCSRF, gotAuth string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotCSRF = r.Header.Get("x-codeium-csrf-token")
-		gotAuth = r.Header.Get("Authorization")
-		if r.URL.Path != "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary" {
-			t.Errorf("path = %s", r.URL.Path)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"response":%s}`, summaryFixture)
-	}))
-	defer srv.Close()
-	writeDaemon(t, daemonDir, serverPort(t, srv.URL), "csrf-value")
-
-	p := New(Options{
-		Home:      home,
-		DaemonDir: daemonDir,
-		T3Roots:   []string{},
-		Transport: srv.Client(),
-		BaseURL:   "https://example.invalid",
-		GOOS:      "linux",
-	})
-	if !p.Detect(context.Background()) {
-		t.Fatal("Detect = false, want true")
-	}
-	snap, err := p.Fetch(context.Background())
-	if err != nil {
-		t.Fatalf("Fetch: %v", err)
-	}
-	if gotCSRF != "csrf-value" {
-		t.Errorf("csrf header = %q", gotCSRF)
-	}
-	if gotAuth != "" {
-		t.Errorf("Authorization = %q, want empty", gotAuth)
-	}
-	if len(snap.Windows) != 2 {
-		t.Fatalf("windows = %+v", snap.Windows)
-	}
-}
-
-func TestFetchDaemonFallsBackToToken(t *testing.T) {
-	root := t.TempDir()
-	writeToken(t, root, "instance-a", tokenJSON("fallback-token", "2026-11-25T01:00:00Z"))
-	daemonDir := filepath.Join(t.TempDir(), "daemon")
-
-	daemonHits := 0
-	daemonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		daemonHits++
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-	}))
-	defer daemonSrv.Close()
-	writeDaemon(t, daemonDir, serverPort(t, daemonSrv.URL), "csrf-value")
-
-	apiHits := 0
-	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		apiHits++
-		if got := r.Header.Get("Authorization"); got != "Bearer fallback-token" {
-			t.Errorf("Authorization = %q", got)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, summaryFixture)
-	}))
-	defer apiSrv.Close()
-
-	p := New(Options{
-		Home:      t.TempDir(),
-		DaemonDir: daemonDir,
-		T3Roots:   []string{root},
-		Transport: apiSrv.Client(),
-		BaseURL:   apiSrv.URL,
-		GOOS:      "linux",
-		Now:       func() time.Time { return time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC) },
+func TestFetchTextFallback(t *testing.T) {
+	p := cliProvider(t, time.Now(), func(context.Context, string, ...string) ([]byte, []byte, error) {
+		return []byte(usageText), nil, nil
 	})
 	snap, err := p.Fetch(context.Background())
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	if daemonHits != 1 || apiHits != 1 {
-		t.Errorf("hits daemon=%d api=%d, want 1 and 1", daemonHits, apiHits)
+	byName := windowMap(snap.Windows)
+	if len(byName) != 2 {
+		t.Fatalf("windows = %+v, want 2", snap.Windows)
 	}
-	if len(snap.Windows) != 2 {
-		t.Fatalf("windows = %+v", snap.Windows)
+	if got := byName["week"].UsedPercent; got != 50 {
+		t.Errorf("week UsedPercent = %v, want 50", got)
+	}
+	if got := byName["5h"].UsedPercent; got != 75 {
+		t.Errorf("5h UsedPercent = %v, want 75", got)
 	}
 }
 
-func TestFetchExpiredToken(t *testing.T) {
-	root := t.TempDir()
-	writeToken(t, root, "instance-a", tokenJSON("expired", "2026-11-24T00:00:00Z"))
-	p := New(Options{
-		Home:    t.TempDir(),
-		T3Roots: []string{root},
-		GOOS:    "linux",
-		Now:     func() time.Time { return time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC) },
+func TestFetchAuthenticationFailure(t *testing.T) {
+	p := cliProvider(t, time.Now(), func(context.Context, string, ...string) ([]byte, []byte, error) {
+		return nil, []byte("Authentication required. Please visit the URL to log in:\nhttps://accounts.google.com/o/oauth2/auth?..."), errors.New("exit status 1")
 	})
 	_, err := p.Fetch(context.Background())
-	if !plan.IsReason(err, plan.ReasonTokenExpired) {
-		t.Fatalf("err = %v, want token_expired", err)
+	if !plan.IsReason(err, plan.ReasonNoCredentials) {
+		t.Fatalf("err = %v, want no_credentials", err)
 	}
 }
 
-func TestFetchNoCredentials(t *testing.T) {
-	p := New(Options{Home: t.TempDir(), T3Roots: []string{}, GOOS: "linux"})
+func TestFetchCommandFailure(t *testing.T) {
+	p := cliProvider(t, time.Now(), func(context.Context, string, ...string) ([]byte, []byte, error) {
+		return nil, []byte("boom"), errors.New("exit status 1")
+	})
+	_, err := p.Fetch(context.Background())
+	if !plan.IsReason(err, plan.ReasonSourceUnreadable) {
+		t.Fatalf("err = %v, want source_unreadable", err)
+	}
+}
+
+func TestFetchMissingBinary(t *testing.T) {
+	p := New(Options{
+		Home:     t.TempDir(),
+		Binary:   "agy-not-installed-for-this-test",
+		LookPath: func(string) (string, error) { return "", errors.New("not found") },
+	})
 	if p.Detect(context.Background()) {
 		t.Fatal("Detect = true, want false")
 	}
@@ -260,108 +155,94 @@ func TestFetchNoCredentials(t *testing.T) {
 	}
 }
 
-func TestDetectDoesNotReadKeychain(t *testing.T) {
-	p := New(Options{
-		Home:    t.TempDir(),
-		T3Roots: []string{},
-		GOOS:    "darwin",
-		KeychainLookup: func(context.Context, string, string) (string, error) {
-			t.Fatal("Detect read the Keychain")
-			return "", nil
-		},
-	})
-	if p.Detect(context.Background()) {
-		t.Fatal("Detect = true, want false")
-	}
-}
-
-func TestFetchFromKeychain(t *testing.T) {
-	raw := tokenJSON("keychain-token", "2026-11-25T01:00:00Z")
-	value := keychainPrefix + base64.StdEncoding.EncodeToString([]byte(raw))
-
-	var gotAuth string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, summaryFixture)
-	}))
-	defer srv.Close()
-
-	p := New(Options{
-		Home:          t.TempDir(),
-		T3Roots:       []string{},
-		Transport:     srv.Client(),
-		BaseURL:       srv.URL,
-		GOOS:          "darwin",
-		KeychainValue: value,
-		Now:           func() time.Time { return time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC) },
-	})
-	if _, err := p.Fetch(context.Background()); err != nil {
-		t.Fatalf("Fetch: %v", err)
-	}
-	if gotAuth != "Bearer keychain-token" {
-		t.Errorf("Authorization = %q", gotAuth)
-	}
-}
-
 func TestFetchMalformed(t *testing.T) {
-	root := t.TempDir()
-	writeToken(t, root, "instance-a", tokenJSON("token", "2026-11-25T01:00:00Z"))
-	srv := serveFixture(t, `not json`)
-	p := New(Options{
-		Home:      t.TempDir(),
-		T3Roots:   []string{root},
-		Transport: srv.Client(),
-		BaseURL:   srv.URL,
-		GOOS:      "linux",
-		Now:       func() time.Time { return time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC) },
+	p := cliProvider(t, time.Now(), func(context.Context, string, ...string) ([]byte, []byte, error) {
+		return []byte("not json"), nil, nil
 	})
-	if _, err := p.Fetch(context.Background()); !plan.IsReason(err, plan.ReasonMalformed) {
+	_, err := p.Fetch(context.Background())
+	if !plan.IsReason(err, plan.ReasonMalformed) {
 		t.Fatalf("err = %v, want malformed_response", err)
 	}
 }
 
 func TestFetchNoGeminiGroup(t *testing.T) {
-	root := t.TempDir()
-	writeToken(t, root, "instance-a", tokenJSON("token", "2026-11-25T01:00:00Z"))
-	srv := serveFixture(t, `{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-5h","remainingFraction":1}]}]}`)
-	p := New(Options{
-		Home:      t.TempDir(),
-		T3Roots:   []string{root},
-		Transport: srv.Client(),
-		BaseURL:   srv.URL,
-		GOOS:      "linux",
-		Now:       func() time.Time { return time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC) },
+	p := cliProvider(t, time.Now(), func(context.Context, string, ...string) ([]byte, []byte, error) {
+		return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","remaining_fraction":1}]}]}}}`), nil, nil
 	})
-	if _, err := p.Fetch(context.Background()); !plan.IsReason(err, plan.ReasonNoData) {
+	_, err := p.Fetch(context.Background())
+	if !plan.IsReason(err, plan.ReasonNoData) {
 		t.Fatalf("err = %v, want no_data", err)
 	}
 }
 
-func TestUserAgent(t *testing.T) {
-	p := New(Options{GOOS: "darwin", GOARCH: "arm64"})
-	want := "antigravity/hub/2.24.0 (aidev_client; os_type=darwin; arch=arm64; cl=963137146)"
-	if got := p.userAgent(); got != want {
-		t.Errorf("userAgent = %q, want %q", got, want)
+func TestFetchStatusError(t *testing.T) {
+	p := cliProvider(t, time.Now(), func(context.Context, string, ...string) ([]byte, []byte, error) {
+		return []byte(`{"status":"ERROR","error":"authentication failed or timed out"}`), nil, errors.New("exit status 1")
+	})
+	_, err := p.Fetch(context.Background())
+	if !plan.IsReason(err, plan.ReasonNoCredentials) {
+		t.Fatalf("err = %v, want no_credentials", err)
 	}
 }
 
-func TestDefaultT3RootsHonorsT3CODEHOME(t *testing.T) {
+func TestDetect(t *testing.T) {
+	home := t.TempDir()
+	agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := New(Options{
+		Home:     home,
+		LookPath: func(string) (string, error) { return "/usr/local/bin/agy", nil },
+	})
+	if !p.Detect(context.Background()) {
+		t.Fatal("Detect = false, want true")
+	}
+	if err := os.RemoveAll(agyDir); err != nil {
+		t.Fatal(err)
+	}
+	if p.Detect(context.Background()) {
+		t.Fatal("Detect = true without the CLI data dir")
+	}
+}
+
+func TestDetectFindsUserLocalBinary(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "agy"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".gemini", "antigravity-cli"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := New(Options{
+		Home:     home,
+		LookPath: func(string) (string, error) { return "", errors.New("not on PATH") },
+	})
+	path, ok := p.resolveBinary()
+	if !ok || path != filepath.Join(dir, "agy") {
+		t.Fatalf("resolveBinary = %q, %v", path, ok)
+	}
+	if !p.Detect(context.Background()) {
+		t.Fatal("Detect = false, want true")
+	}
+}
+
+func TestDefaultAgyDirHonorsGEMINICLIHOME(t *testing.T) {
 	p := New(Options{
 		Home: "/Users/example",
 		Getenv: func(key string) string {
-			if key == "T3CODE_HOME" {
-				return "/custom/t3"
+			if key == "GEMINI_CLI_HOME" {
+				return "/custom/gemini"
 			}
 			return ""
 		},
 	})
-	want := []string{
-		filepath.Join("/custom/t3", "userdata", "providers", "antigravity"),
-		filepath.Join("/custom/t3", "dev", "providers", "antigravity"),
-	}
-	if strings.Join(p.t3Roots, "|") != strings.Join(want, "|") {
-		t.Errorf("t3Roots = %v, want %v", p.t3Roots, want)
+	if want := filepath.Join("/custom/gemini", "antigravity-cli"); p.agyDir != want {
+		t.Errorf("agyDir = %q, want %q", p.agyDir, want)
 	}
 }
 
@@ -382,10 +263,64 @@ func TestBucketWindowName(t *testing.T) {
 	}
 }
 
+func TestWindowFromLabel(t *testing.T) {
+	tests := map[string]string{
+		"Weekly Limit Remaining":       "weekly",
+		"Five Hour Limit Remaining":    "5h",
+		"Something Else":               "",
+		"5-hour Limit Remaining":       "5h",
+		"Not weekly but contains week": "weekly",
+	}
+	for label, want := range tests {
+		if got := windowFromLabel(label); got != want {
+			t.Errorf("windowFromLabel(%q) = %q, want %q", label, got, want)
+		}
+	}
+}
+
+func TestClassifyCommandError(t *testing.T) {
+	tests := []struct {
+		stderr string
+		want   plan.Reason
+	}{
+		{"Authentication required", plan.ReasonNoCredentials},
+		{"please log in", plan.ReasonNoCredentials},
+		{"rate limit exceeded", plan.ReasonRateLimited},
+		{"unsupported platform", plan.ReasonUnsupported},
+		{"something else", plan.ReasonSourceUnreadable},
+	}
+	for _, tt := range tests {
+		err := classifyCommandError([]byte(tt.stderr))
+		if !plan.IsReason(err, tt.want) {
+			t.Errorf("classifyCommandError(%q) = %v, want %s", tt.stderr, err, tt.want)
+		}
+	}
+}
+
 func windowMap(windows []plan.Window) map[string]plan.Window {
 	out := make(map[string]plan.Window, len(windows))
 	for _, w := range windows {
 		out[w.Name] = w
 	}
 	return out
+}
+
+func TestParseUsageTextIgnoresBadLines(t *testing.T) {
+	reply := parseUsageText("no tabs here\nGemini Models\tWeekly Limit Remaining\tnot-a-percent\tx\n")
+	if reply != nil {
+		t.Fatalf("reply = %+v, want nil", reply)
+	}
+}
+
+func TestParseUsageTextTrimsCR(t *testing.T) {
+	reply := parseUsageText("Gemini Models\tWeekly Limit Remaining\t50%\t2026-12-01T00:33:08Z\r\n")
+	if reply == nil || len(reply.Groups) != 1 || len(reply.Groups[0].Buckets) != 1 {
+		t.Fatalf("reply = %+v", reply)
+	}
+	if got := *reply.Groups[0].Buckets[0].RemainingFraction; got != 0.5 {
+		t.Errorf("remaining = %v, want 0.5", got)
+	}
+	if !strings.HasPrefix(reply.Groups[0].DisplayName, "Gemini") {
+		t.Errorf("group = %q", reply.Groups[0].DisplayName)
+	}
 }
