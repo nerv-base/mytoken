@@ -3,6 +3,18 @@
 The section of each version is also what the app's update window shows, so
 every release needs one here (`## 0.2.1`), written for the people updating.
 
+## 0.6.2
+
+- **Antigravity quota now comes from the agy CLI's own `/usage` command.** 0.6.1
+  read the Gemini 5-hour and weekly windows through Cloud Code's internal quota
+  endpoint, reusing the stored OAuth login — an approach Google warns can get a
+  user's account flagged. MyToken now runs `agy -p /usage` headlessly and reads
+  the same windows from its output. The built-in slash command starts no model
+  turn and spends no quota, and MyToken never calls the internal endpoint, reads
+  the token or impersonates the Antigravity client. The Antigravity card now
+  needs the `agy` CLI and its sign-in on the same machine; a desktop-app-only
+  install no longer shows it.
+
 ## 0.6.1
 
 - **Antigravity's Gemini quota is on the dashboard.** The plan card reads the
