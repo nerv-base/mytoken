@@ -1,15 +1,15 @@
 // Package gui is MyToken's native interface: the main window and the tray
-// panel, drawn with MyGo's ui package.
+// panel, drawn with MyGo 1.0's retained, signal-based ui package.
 //
 // Look: opaque, quiet surfaces; color is reserved for money, quota and the
-// tools themselves. Motion is limited to a few places where it carries
-// meaning (quota rings, rolling figures, charts morphing between ranges, the
-// tray's burn band) and is paint-only wherever MyGo allows it.
+// tools themselves. Adaptive colors use style.LightDark so theme switches
+// repaint without rebuilding or rebinding views.
 package gui
 
 import (
 	"embed"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/nerv-base/mytoken/internal/model"
 )
@@ -18,194 +18,225 @@ import (
 const (
 	display  = "SF Pro Display, system-ui"
 	textFace = "SF Pro Text, system-ui"
+	monoFace = "SF Mono, Menlo, Consolas, monospace"
 )
 
-// palette is one appearance's colors. The surfaces are quiet graphite or
-// paper; the one accent is a calm blue; color otherwise belongs to the
-// tools (their brands) and to state (good, warn, bad).
-type palette struct {
-	dark bool
-	// bg is the window, side the sidebar, card a raised surface, raised a
-	// tile inside a card, well a recessed track (bars, rings, inputs).
-	bg, side, card, raised, well ui.Color
-	// ink, muted and faint color text; line colors hairlines and grids.
-	ink, muted, faint, line ui.Color
-	hover, selected         ui.Color
-	accent, accent2         ui.Color // accent2 is the accent's cooler partner in gradients
-	good, warn, bad         ui.Color
-	tip                     ui.Color // a tooltip's background
-}
+// Adaptive semantic palette pairs (defined once at package level so style
+// interning keeps them constant across frames and theme switches).
+var (
+	colBg              = s.LightDark(s.Hex("#F4F5F7"), s.Hex("#111114"))
+	colSide            = s.LightDark(s.Hex("#ECEDF0"), s.Hex("#16161A"))
+	colCard            = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1B1B20"))
+	colCardHover       = s.LightDark(s.Hex("#FCFCFE"), s.Hex("#202026"))
+	colRaised          = s.LightDark(s.RGBA(20, 22, 40, 0.028), s.RGBA(255, 255, 255, 0.038))
+	colRaisedHover     = s.LightDark(s.RGBA(20, 22, 40, 0.052), s.RGBA(255, 255, 255, 0.062))
+	colWell            = s.LightDark(s.RGBA(20, 22, 40, 0.068), s.RGBA(255, 255, 255, 0.075))
+	colWellHover       = s.LightDark(s.RGBA(20, 22, 40, 0.095), s.RGBA(255, 255, 255, 0.12))
+	colInk             = s.LightDark(s.Hex("#18191D"), s.Hex("#EFEFF3"))
+	colMuted           = s.LightDark(s.RGBA(36, 38, 48, 0.62), s.RGBA(235, 235, 245, 0.58))
+	colFaint           = s.LightDark(s.RGBA(36, 38, 48, 0.40), s.RGBA(235, 235, 245, 0.36))
+	colLine            = s.LightDark(s.RGBA(20, 22, 40, 0.075), s.RGBA(255, 255, 255, 0.07))
+	colCardBorder      = s.LightDark(s.RGBA(20, 22, 40, 0.065), s.RGBA(255, 255, 255, 0.065))
+	colCardBorderHover = s.LightDark(s.RGBA(20, 22, 40, 0.12), s.RGBA(255, 255, 255, 0.115))
+	colHover           = s.LightDark(s.RGBA(20, 22, 40, 0.045), s.RGBA(255, 255, 255, 0.055))
+	colSelected        = s.LightDark(s.RGBA(59, 111, 224, 0.11), s.RGBA(122, 162, 247, 0.17))
+	colAccent          = s.LightDark(s.Hex("#3B6FE0"), s.Hex("#7AA2F7"))
+	colAccentHover     = s.LightDark(s.Hex("#2F60CC"), s.Hex("#93B4FA"))
+	colAccent2         = s.LightDark(s.Hex("#169C93"), s.Hex("#5FC9C0"))
+	colGood            = s.LightDark(s.Hex("#1F9D62"), s.Hex("#4CC38A"))
+	colWarn            = s.LightDark(s.Hex("#C98A12"), s.Hex("#E5B454"))
+	colBad             = s.LightDark(s.Hex("#D9534F"), s.Hex("#EE6D6D"))
+	colTip             = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#26262D"))
+	colTipBorder       = s.LightDark(s.RGBA(20, 22, 40, 0.10), s.RGBA(255, 255, 255, 0.11))
+	colKnob            = s.LightDark(s.Hex("#FFFFFF"), s.RGBA(255, 255, 255, 0.14))
+	colKnobShadow      = s.LightDark(s.RGBA(20, 22, 40, 0.13), s.RGBA(0, 0, 0, 0.25))
+	colCardShadow      = s.LightDark(s.RGBA(20, 22, 40, 0.045), s.RGBA(0, 0, 0, 0.22))
+	colCardTopSheen    = s.LightDark(s.RGBA(255, 255, 255, 0.75), s.RGBA(255, 255, 255, 0.045))
+	colDeckFront       = colCard.Mix(colInk, 0.025)
+	colDeckFrontHover  = colDeckFront.Mix(colInk, 0.03)
+	colPanelBg         = s.LightDark(s.RGBA(244, 245, 247, 0.88), s.RGBA(20, 20, 24, 0.88))
+	colPanelCard       = s.LightDark(s.RGBA(255, 255, 255, 0.68), s.RGBA(255, 255, 255, 0.06))
+	colPanelBorder     = s.LightDark(s.RGBA(20, 22, 40, 0.07), s.RGBA(255, 255, 255, 0.085))
+	colRowStripe       = s.LightDark(s.RGBA(20, 22, 40, 0.018), s.RGBA(255, 255, 255, 0.022))
 
-func paletteFor(dark bool) palette {
-	if dark {
-		return palette{
-			dark: true,
-			bg:   ui.Hex("#121214"), side: ui.Hex("#161619"), card: ui.Hex("#1C1C20"),
-			raised: ui.RGBA(255, 255, 255, 0.035), well: ui.RGBA(255, 255, 255, 0.07),
-			ink: ui.Hex("#EDEDF0"), muted: ui.RGBA(235, 235, 245, 0.56), faint: ui.RGBA(235, 235, 245, 0.32),
-			line:  ui.RGBA(255, 255, 255, 0.06),
-			hover: ui.RGBA(255, 255, 255, 0.05), selected: ui.RGBA(122, 162, 247, 0.16),
-			accent: ui.Hex("#7AA2F7"), accent2: ui.Hex("#5FC9C0"),
-			good: ui.Hex("#4CC38A"), warn: ui.Hex("#E5B454"), bad: ui.Hex("#EE6D6D"),
-			tip: ui.Hex("#2A2A2F"),
-		}
-	}
-	return palette{
-		bg: ui.Hex("#F4F4F6"), side: ui.Hex("#EDEDF0"), card: ui.Hex("#FFFFFF"),
-		raised: ui.RGBA(20, 20, 40, 0.025), well: ui.RGBA(20, 20, 40, 0.06),
-		ink: ui.Hex("#1A1B1F"), muted: ui.RGBA(40, 42, 52, 0.60), faint: ui.RGBA(40, 42, 52, 0.36),
-		line:  ui.RGBA(20, 20, 40, 0.07),
-		hover: ui.RGBA(20, 20, 40, 0.04), selected: ui.RGBA(59, 111, 224, 0.10),
-		accent: ui.Hex("#3B6FE0"), accent2: ui.Hex("#169C93"),
-		good: ui.Hex("#1F9D62"), warn: ui.Hex("#C98A12"), bad: ui.Hex("#D9534F"),
-		tip: ui.Hex("#FFFFFF"),
-	}
-}
+	// Medal colors for top-3 rankings.
+	colGoldFg   = s.LightDark(s.Hex("#B7801A"), s.Hex("#F0C564"))
+	colSilverFg = s.LightDark(s.Hex("#687284"), s.Hex("#B8C1D1"))
+	colBronzeFg = s.LightDark(s.Hex("#A0623A"), s.Hex("#DCA079"))
 
-// applyTheme sets MyToken's theme on c and returns the palette. dark
-// overrides the system appearance when set.
-func applyTheme(c *ui.Context, appearance string) palette {
-	base := c.Theme()
-	dark := base.Dark
-	switch appearance {
-	case "light":
-		dark = false
-	case "dark":
-		dark = true
-	}
-	pal := paletteFor(dark)
-	t := *base
-	t.Dark = dark
-	t.Accent = pal.accent
-	t.AccentHover = pal.accent.Mix(ui.RGB(255, 255, 255), 0.12)
-	t.AccentPressed = pal.accent.Mix(ui.RGB(0, 0, 0), 0.12)
-	t.AccentText = ui.RGB(255, 255, 255)
-	t.Text = pal.ink
-	t.TextMuted = pal.muted
-	t.Background = pal.bg
-	t.Radius = 8
-	t.Font = textFace
+	// Cache-read bar tint, soft enough that input/output stay clearly distinct.
+	colCacheReadBar = s.LightDark(s.Hex("#A8C0F4"), s.Hex("#475A84"))
+)
+
+var (
+	lightTheme = buildTheme(false)
+	darkTheme  = buildTheme(true)
+)
+
+func buildTheme(dark bool) *ui.Theme {
+	var base ui.Theme
 	if dark {
-		t.Surface = ui.RGBA(255, 255, 255, 0.07)
-		t.SurfaceHover = ui.RGBA(255, 255, 255, 0.11)
-		t.SurfacePressed = ui.RGBA(255, 255, 255, 0.15)
-		t.Border = ui.RGBA(255, 255, 255, 0.10)
+		base = *ui.DarkTheme()
+		base.Dark = true
+		base.Background = s.Hex("#111114")
+		base.Surface = s.RGBA(255, 255, 255, 0.07)
+		base.SurfaceHover = s.RGBA(255, 255, 255, 0.11)
+		base.SurfacePressed = s.RGBA(255, 255, 255, 0.15)
+		base.Border = s.RGBA(255, 255, 255, 0.10)
+		base.Text = s.Hex("#EFEFF3")
+		base.TextMuted = s.RGBA(235, 235, 245, 0.58)
+		base.Accent = s.Hex("#7AA2F7")
+		base.AccentHover = base.Accent.Mix(s.RGB(255, 255, 255), 0.12)
+		base.AccentPressed = base.Accent.Mix(s.RGB(0, 0, 0), 0.12)
+		base.Danger = s.Hex("#EE6D6D")
+		base.Warning = s.Hex("#E5B454")
+		base.Success = s.Hex("#4CC38A")
+		base.Selection = s.RGBA(122, 162, 247, 0.25)
+		base.Focus = s.RGBA(122, 162, 247, 0.55)
 	} else {
-		t.Surface = ui.RGBA(255, 255, 255, 1)
-		t.SurfaceHover = ui.Hex("#F4F4F7")
-		t.SurfacePressed = ui.Hex("#EAEAEE")
-		t.Border = ui.RGBA(20, 20, 40, 0.12)
+		base = *ui.LightTheme()
+		base.Dark = false
+		base.Background = s.Hex("#F4F5F7")
+		base.Surface = s.Hex("#FFFFFF")
+		base.SurfaceHover = s.Hex("#F4F5F8")
+		base.SurfacePressed = s.Hex("#E8E9EE")
+		base.Border = s.RGBA(20, 22, 40, 0.12)
+		base.Text = s.Hex("#18191D")
+		base.TextMuted = s.RGBA(36, 38, 48, 0.62)
+		base.Accent = s.Hex("#3B6FE0")
+		base.AccentHover = base.Accent.Mix(s.RGB(255, 255, 255), 0.12)
+		base.AccentPressed = base.Accent.Mix(s.RGB(0, 0, 0), 0.12)
+		base.Danger = s.Hex("#D9534F")
+		base.Warning = s.Hex("#C98A12")
+		base.Success = s.Hex("#1F9D62")
+		base.Selection = s.RGBA(59, 111, 224, 0.18)
+		base.Focus = s.RGBA(59, 111, 224, 0.45)
 	}
-	c.SetTheme(&t)
-	return pal
+	base.AccentText = s.RGB(255, 255, 255)
+	base.Radius = 8
+	base.Font = textFace
+	return &base
+}
+
+// applyAppearance binds MyToken's light/dark themes on c according to mode
+// ("", "light", "dark"). Called inside a ui.Effect on the window's thread.
+func applyAppearance(c *ui.Context, mode string) {
+	switch mode {
+	case "light":
+		c.SetTheme(lightTheme)
+	case "dark":
+		c.SetTheme(darkTheme)
+	default:
+		c.SetThemes(lightTheme, darkTheme)
+	}
 }
 
 // usageColor is the color of a quota or share that is frac used.
-func (p palette) usageColor(frac float64) ui.Color {
+func usageColor(frac float64) s.Color {
 	switch {
 	case frac >= 0.85:
-		return p.bad
+		return colBad
 	case frac >= 0.7:
-		return p.warn
+		return colWarn
 	}
-	return p.good
+	return colGood
 }
 
 // series is the palette of chart series that are not tools (models,
 // providers, projects), in the order they are given: muted, evenly spaced
 // hues that sit together.
-var series = []ui.Color{
-	ui.Hex("#6F96EA"), ui.Hex("#4FB3A9"), ui.Hex("#D9A54C"), ui.Hex("#D97A8C"),
-	ui.Hex("#9A86DB"), ui.Hex("#5BAAD1"), ui.Hex("#C9845A"), ui.Hex("#8BAF6A"),
+var series = []s.Color{
+	s.Hex("#6F96EA"), s.Hex("#4FB3A9"), s.Hex("#D9A54C"), s.Hex("#D97A8C"),
+	s.Hex("#9A86DB"), s.Hex("#5BAAD1"), s.Hex("#C9845A"), s.Hex("#8BAF6A"),
 }
 
-func seriesAt(i int) ui.Color { return series[((i%len(series))+len(series))%len(series)] }
+func seriesAt(i int) s.Color { return series[((i%len(series))+len(series))%len(series)] }
 
 // otherColor colors the "everything else" bucket.
-var otherColor = ui.Hex("#8E8E99")
+var otherColor = s.Hex("#8E8E99")
 
 // harnessColor gives each tool a stable color: a hue near its brand's, at
 // one shared lightness and softness, so that tools side by side in a bar or
 // a legend read as one family instead of a row of loud logos.
-func harnessColor(h model.Harness) ui.Color {
+func harnessColor(h model.Harness) s.Color {
 	switch h {
 	case model.ClaudeCode:
-		return ui.Hex("#D98B6F")
+		return s.Hex("#D98B6F")
 	case model.ClaudeDesktop:
-		return ui.Hex("#C9A27C")
+		return s.Hex("#C9A27C")
 	case model.Codex:
-		return ui.Hex("#5AB497")
+		return s.Hex("#5AB497")
 	case model.DSH:
-		return ui.Hex("#7F98EC")
+		return s.Hex("#7F98EC")
 	case model.Pi:
-		return ui.Hex("#56B2B8")
+		return s.Hex("#56B2B8")
 	case model.Gemini:
-		return ui.Hex("#6AA5DD")
+		return s.Hex("#6AA5DD")
 	case model.OpenCode:
-		return ui.Hex("#9B8BD8")
+		return s.Hex("#9B8BD8")
 	case model.Crush:
-		return ui.Hex("#D985A0")
+		return s.Hex("#D985A0")
 	case model.Cline:
-		return ui.Hex("#8E96A8")
+		return s.Hex("#8E96A8")
 	case model.Roo:
-		return ui.Hex("#CF8FB5")
+		return s.Hex("#CF8FB5")
 	case model.Kilo:
-		return ui.Hex("#D3AE62")
+		return s.Hex("#D3AE62")
 	case model.OpenClaude:
-		return ui.Hex("#8FBA74")
+		return s.Hex("#8FBA74")
 	case model.Qwen:
-		return ui.Hex("#8A8FE0")
+		return s.Hex("#8A8FE0")
 	case model.Kimi:
-		return ui.Hex("#6E9FE6")
+		return s.Hex("#6E9FE6")
 	case model.Grok:
-		return ui.Hex("#9097A3")
+		return s.Hex("#9097A3")
 	case model.OpenClaw:
-		return ui.Hex("#DE8A84")
+		return s.Hex("#DE8A84")
 	case model.Goose:
-		return ui.Hex("#7FA88A")
+		return s.Hex("#7FA88A")
 	case model.Droid:
-		return ui.Hex("#E09A6A")
+		return s.Hex("#E09A6A")
 	case model.Forge:
-		return ui.Hex("#BF9676")
+		return s.Hex("#BF9676")
 	case model.WorkBuddy:
-		return ui.Hex("#5FBB9D")
+		return s.Hex("#5FBB9D")
 	case model.CodeBuddy:
-		return ui.Hex("#9A8FDF")
+		return s.Hex("#9A8FDF")
 	case model.CodeBuddyCN:
 		// The mainland build keeps the same mark, shifted to its own blue.
-		return ui.Hex("#6C8EF5")
+		return s.Hex("#6C8EF5")
 	case model.Cindy:
-		return ui.Hex("#E2685F")
+		return s.Hex("#E2685F")
 	case model.Hermes:
-		return ui.Hex("#C9B16A")
+		return s.Hex("#C9B16A")
 	case model.Amp:
-		return ui.Hex("#E0907F")
+		return s.Hex("#E0907F")
 	case model.Kiro:
-		return ui.Hex("#A98BE0")
+		return s.Hex("#A98BE0")
 	case model.Zed:
-		return ui.Hex("#7095E0")
+		return s.Hex("#7095E0")
 	case model.Antigravity:
-		return ui.Hex("#73A0E8")
+		return s.Hex("#73A0E8")
 	case model.Codebuff:
-		return ui.Hex("#67BFA0")
+		return s.Hex("#67BFA0")
 	case model.Mux:
-		return ui.Hex("#8A95A6")
+		return s.Hex("#8A95A6")
 	case model.ZCode:
-		return ui.Hex("#8D88E6")
+		return s.Hex("#8D88E6")
 	case model.MiniMaxCode:
-		return ui.Hex("#E29B6E")
+		return s.Hex("#E29B6E")
 	case model.MiMoCode:
-		return ui.Hex("#E5A877")
+		return s.Hex("#E5A877")
 	case model.StepCode:
-		return ui.Hex("#6F92E3")
+		return s.Hex("#6F92E3")
 	case model.Trae:
 		// Trae's own mark is a black tile; the color is the red it accents with.
-		return ui.Hex("#E2564A")
+		return s.Hex("#E2564A")
 	case model.Qoder:
 		// Qoder's mark is green.
-		return ui.Hex("#2ADB5C")
+		return s.Hex("#2ADB5C")
 	}
-	return ui.Hex("#9297A3")
+	return s.Hex("#9297A3")
 }
 
 // Tool marks are the tools' own logos (the MIT-licensed @lobehub/icons set
@@ -294,24 +325,28 @@ var harnessIcons = func() map[model.Harness]brandMark {
 }()
 
 // toolBadge is a tool's logo on a tinted rounded square.
-func toolBadge(c *ui.Context, h model.Harness, box float32) ui.Element {
+func toolBadge(h model.Harness, box float32) ui.Element {
 	m, ok := harnessIcons[h]
 	if ok && m.tile {
-		return ui.Image(c, m.svg).Size(box, box).Shrink(0)
+		return ui.Image(m.svg).Style(s.Width(box), s.Height(box), s.NoShrink(true))
 	}
 	col := harnessColor(h)
-	return ui.Box(c).Size(box, box).Radius(box * 0.28).Center().Shrink(0).Background(col.Alpha(0.14)).Children(func() {
+	return ui.Box().Style(
+		s.Width(box), s.Height(box), s.Radius(box*0.28),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		s.Background(col.Alpha(0.14)),
+	).Children(func() {
 		switch {
 		case !ok:
 			name := []rune(h.DisplayName())
 			if len(name) == 0 {
 				name = []rune("?")
 			}
-			ui.Text(c, string(name[0])).FontSize(box * 0.5).Bold().TextColor(col)
+			ui.Text(string(name[0])).Style(s.FontSize(box*0.5), s.FontWeight(s.Bold), s.TextColor(col))
 		case m.colored:
-			ui.Image(c, m.svg).Size(box*0.58, box*0.58).Shrink(0)
+			ui.Image(m.svg).Style(s.Width(box*0.58), s.Height(box*0.58), s.NoShrink(true))
 		default:
-			ui.Icon(c, m.svg).FontSize(box * 0.58).TextColor(col).Shrink(0)
+			ui.Icon(m.svg).Style(s.FontSize(box*0.58), s.TextColor(col), s.NoShrink(true))
 		}
 	})
 }

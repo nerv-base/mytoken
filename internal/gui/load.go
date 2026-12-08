@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/nerv-base/mytoken/internal/model"
 	"github.com/nerv-base/mytoken/internal/query"
 )
@@ -44,9 +43,6 @@ type overview struct {
 	// hours is today by clock hour, split by hourTools (today's top tools).
 	hours     [24]dayCost
 	hourTools []model.Harness
-
-	quotas []Quota
-	active []activeSession
 }
 
 type dayCost struct {
@@ -93,23 +89,32 @@ func (a *App) loadOverview() {
 	now := a.now()
 	quotas := a.d.Quotas
 	a.run(&a.ovJob, func(ctx context.Context) func() {
-		ov, err := computeOverview(ctx, q, now, &a.recent)
-		if quotas != nil {
-			ov.quotas = quotas()
+		ov, active, err := computeOverview(ctx, q, now, &a.recent)
+		var qs []Quota
+		hasQuotas := quotas != nil
+		if hasQuotas {
+			qs = quotas()
 		}
 		return func() {
 			if err != nil {
-				a.ov.err = err.Error()
+				cur := a.ov.Peek()
+				cur.err = err.Error()
+				a.ov.Set(cur)
 				return
 			}
-			a.ov = ov
+			a.ov.Set(ov)
+			a.active.Set(active)
+			if hasQuotas {
+				a.quotas.Set(qs)
+			}
 			a.updateTray()
 		}
 	})
 }
 
-func computeOverview(ctx context.Context, q Query, now time.Time, recent *recentEvents) (overview, error) {
+func computeOverview(ctx context.Context, q Query, now time.Time, recent *recentEvents) (overview, []activeSession, error) {
 	ov := overview{ready: true}
+	var active []activeSession
 	today := dayStart(now)
 	ov.day = today
 	tomorrow := today.AddDate(0, 0, 1)
@@ -144,11 +149,11 @@ func computeOverview(ctx context.Context, q Query, now time.Time, recent *recent
 	}()
 	go func() {
 		defer wg.Done()
-		ov.active, errA = activeSessions(ctx, q, now, recent)
+		active, errA = activeSessions(ctx, q, now, recent)
 	}()
 	wg.Wait()
 	if err := errors.Join(errU, errT, errA, errH); err != nil {
-		return ov, err
+		return ov, nil, err
 	}
 
 	sum := func(from, to time.Time) query.Totals {
@@ -322,7 +327,7 @@ func computeOverview(ctx context.Context, q Query, now time.Time, recent *recent
 		byCost(ov.byTool[k])
 		byCost(ov.byModel[k])
 	}
-	return ov, nil
+	return ov, active, nil
 }
 
 func flatten(m map[string]*query.Bucket) []query.Bucket {
@@ -600,16 +605,19 @@ func (a *App) loadRanking() {
 	if q == nil {
 		return
 	}
-	r, f, now := a.rangeSel, a.rangeFilter(a.rangeSel), a.now()
+	r := a.rangeSel.Peek()
+	f, now := a.rangeFilter(r), a.now()
 	a.run(&a.rkJob, func(ctx context.Context) func() {
 		rk, err := computeRanking(ctx, q, f, now)
 		rk.forRange = r
 		return func() {
 			if err != nil {
-				a.rk.err = err.Error()
+				cur := a.rk.Peek()
+				cur.err = err.Error()
+				a.rk.Set(cur)
 				return
 			}
-			a.rk = rk
+			a.rk.Set(rk)
 		}
 	})
 }
@@ -755,7 +763,8 @@ func (a *App) loadProjects() {
 	if q == nil {
 		return
 	}
-	r, f := a.rangeSel, a.rangeFilter(a.rangeSel)
+	r := a.rangeSel.Peek()
+	f := a.rangeFilter(r)
 	a.run(&a.pjJob, func(ctx context.Context) func() {
 		rows, err := q.ByProject(ctx, f)
 		byCost(rows)
@@ -765,28 +774,31 @@ func (a *App) loadProjects() {
 		}
 		return func() {
 			if err != nil {
-				a.pj.err = err.Error()
+				cur := a.pj.Peek()
+				cur.err = err.Error()
+				a.pj.Set(cur)
 				return
 			}
-			a.pj = pj
+			a.pj.Set(pj)
 		}
 	})
 }
 
 func (a *App) loadProjectDetail() {
 	q := a.d.Query
-	key := a.pjSel
+	key := a.pjSel.Peek()
 	if q == nil || key == "" {
 		return
 	}
-	f := a.rangeFilter(a.rangeSel)
+	r := a.rangeSel.Peek()
+	f := a.rangeFilter(r)
 	if f.Range.From.IsZero() {
 		// All time: the chart still needs bounds, a year back.
 		today := dayStart(a.now())
 		f.Range = query.Range{From: today.AddDate(0, 0, -364), To: today.AddDate(0, 0, 1)}
 	}
 	f.Project = key
-	all := a.rangeFilter(a.rangeSel)
+	all := a.rangeFilter(r)
 	all.Project = key
 	a.run(&a.pjdJob, func(ctx context.Context) func() {
 		d := projectDetail{key: key, ready: true}
@@ -806,8 +818,8 @@ func (a *App) loadProjectDetail() {
 			d.err = err.Error()
 		}
 		return func() {
-			if a.pjSel == key {
-				a.pjd = d
+			if a.pjSel.Peek() == key {
+				a.pjd.Set(d)
 			}
 		}
 	})
@@ -835,45 +847,55 @@ func (a *App) loadSessions() {
 	if q == nil {
 		return
 	}
-	r, f := a.rangeSel, a.rangeFilter(a.rangeSel)
+	r := a.rangeSel.Peek()
+	f := a.rangeFilter(r)
 	order := query.SortRecent
-	if a.ssSort == 1 {
+	if a.ssSort.Peek() == 1 {
 		order = query.SortCost
 	}
 	a.run(&a.ssJob, func(ctx context.Context) func() {
 		rows, total, err := q.Sessions(ctx, f, order, sessionLimit, 0)
 		return func() {
 			if err != nil {
-				a.ss.err = err.Error()
+				cur := a.ss.Peek()
+				cur.err = err.Error()
+				a.ss.Set(cur)
 				return
 			}
-			a.ss = sessions{ready: true, forRange: r, rows: rows, total: total}
-			a.filterSessions()
+			s := sessions{ready: true, forRange: r, rows: rows, total: total}
+			applySessionFilter(&s, a.ssQuery.Peek(), a.ssTool.Peek())
+			a.ss.Set(s)
 		}
 	})
 }
 
-// filterSessions recomputes the rows that match the search box. It runs
-// when the search or the rows change, never per frame.
+// filterSessions recomputes the rows that match the search box and tool picker.
 func (a *App) filterSessions() {
-	s := &a.ss
-	s.query = a.ssQuery
-	s.shown = s.shown[:0]
-	terms := strings.Fields(strings.ToLower(a.ssQuery))
-	s.tools = s.tools[:0]
+	s := a.ss.Peek()
+	applySessionFilter(&s, a.ssQuery.Peek(), a.ssTool.Peek())
+	a.ss.Set(s)
+}
+
+func applySessionFilter(s *sessions, queryStr, tool string) {
+	s.query = queryStr
+	shown := make([]int, 0, len(s.rows))
+	terms := strings.Fields(strings.ToLower(queryStr))
+	tools := make([]model.Harness, 0, 8)
 	seen := map[model.Harness]bool{}
 	for i, r := range s.rows {
 		if !seen[r.Harness] {
 			seen[r.Harness] = true
-			s.tools = append(s.tools, r.Harness)
+			tools = append(tools, r.Harness)
 		}
-		if a.ssTool != "" && string(r.Harness) != a.ssTool {
+		if tool != "" && string(r.Harness) != tool {
 			continue
 		}
 		if len(terms) == 0 || matches(r, terms) {
-			s.shown = append(s.shown, i)
+			shown = append(shown, i)
 		}
 	}
+	s.shown = shown
+	s.tools = tools
 }
 
 func matches(r query.SessionRow, terms []string) bool {
@@ -907,20 +929,20 @@ func sessionKey(h model.Harness, id string) string { return string(h) + "\x00" +
 
 func (a *App) openSession(r query.SessionRow) {
 	key := sessionKey(r.Harness, r.SessionID)
-	if a.sd.key == key {
+	if a.sd.Peek().key == key {
 		return
 	}
-	a.sd = sessionDetail{key: key, row: r}
-	a.sdEvents = ui.ListState{}
+	a.sd.Set(sessionDetail{key: key, row: r})
 	a.loadSessionDetail()
 }
 
 func (a *App) loadSessionDetail() {
 	q := a.d.Query
-	if q == nil || a.sd.key == "" {
+	cur := a.sd.Peek()
+	if q == nil || cur.key == "" {
 		return
 	}
-	key, h, id := a.sd.key, a.sd.row.Harness, a.sd.row.SessionID
+	key, h, id := cur.key, cur.row.Harness, cur.row.SessionID
 	a.run(&a.sdJob, func(ctx context.Context) func() {
 		row, kids, events, err := q.Session(ctx, h, id)
 		d := sessionDetail{key: key, ready: true, row: row, children: kids, events: events}
@@ -937,8 +959,8 @@ func (a *App) loadSessionDetail() {
 			d.span = events[n-1].Timestamp.Sub(events[0].Timestamp)
 		}
 		return func() {
-			if a.sd.key == key {
-				a.sd = d
+			if a.sd.Peek().key == key {
+				a.sd.Set(d)
 			}
 		}
 	})

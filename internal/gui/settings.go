@@ -6,45 +6,89 @@ import (
 	"strconv"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/nerv-base/mytoken/internal/model"
 	"github.com/nerv-base/mytoken/internal/query"
 	"github.com/nerv-base/mytoken/internal/traekey"
 )
 
-// settingsState is the Settings page's data and what is being edited.
-type settingsState struct {
-	group string // "general", "sources", "prices", "data"
-	job   job    // loading
-	act   job    // an action the user took
-
+type settingsData struct {
 	ready    bool
-	err      string // the last load or action error
-	notice   string // the last action's result
 	sources  []Source
 	unpriced []query.UnpricedModel
 	aliases  []query.ModelAlias
 	custom   []CustomPrice
 	db       DBInfo
+}
 
-	addTool string  // the undetected tool picked to add a folder for
-	fxRate  float64 // the rate field under a non-USD currency
-	login   bool    // the launch-at-login switch
+// settingsState is the Settings page's data and what is being edited.
+type settingsState struct {
+	group      *ui.Signal[string] // "general", "sources", "prices", "data"
+	job        job                // loading
+	act        job                // an action the user took
+	actRunning *ui.Signal[bool]
+
+	data   *ui.Signal[settingsData]
+	err    *ui.Signal[string] // the last load or action error
+	notice *ui.Signal[string] // the last action's result
+
+	langPref   *ui.Signal[string]
+	tzPref     *ui.Signal[string]
+	curPref    *ui.Signal[string]
+	trayPref   *ui.Signal[string]
+	fxRate     *ui.Signal[float64] // the rate field under a non-USD currency
+	login      *ui.Signal[bool]    // the launch-at-login switch
+	autoUpdate *ui.Signal[bool]
 
 	// The alias being added and the custom price being added.
-	aliasFrom, aliasTo string
-	priceModel         string
-	price              [4]float64
+	aliasFrom  *ui.Signal[string]
+	aliasTo    *ui.Signal[string]
+	priceModel *ui.Signal[string]
+	price      [4]*ui.Signal[float64]
 
 	// The database key being typed and the encrypted tool it belongs to.
-	keyTool  model.Harness
-	keyValue string
-	keyStep  string // the step of a capture that is running
+	keyTool  *ui.Signal[model.Harness]
+	keyValue *ui.Signal[string]
+	keyStep  *ui.Signal[string] // the step of a capture that is running
 
 	// Confirmations.
-	confirmRebuild bool
-	confirmDelete  bool
-	deleteWhat     string // "alias:<from>" or "price:<model>"
+	confirmRebuild *ui.Signal[bool]
+	confirmDelete  *ui.Signal[bool]
+	deleteWhat     *ui.Signal[string] // "alias:<from>" or "price:<model>"
+}
+
+func newSettingsState(a *App) settingsState {
+	st := settingsState{
+		group:          ui.NewSignal("general"),
+		actRunning:     ui.NewSignal(false),
+		data:           ui.NewSignalFunc(settingsData{}, nil),
+		err:            ui.NewSignal(""),
+		notice:         ui.NewSignal(""),
+		langPref:       ui.NewSignal(a.pref(PrefLang)),
+		tzPref:         ui.NewSignal(a.pref(PrefTimezone)),
+		curPref:        ui.NewSignal(a.pref(PrefCurrency)),
+		trayPref:       ui.NewSignal(a.pref(PrefTrayTitle)),
+		fxRate:         ui.NewSignal(1.0),
+		login:          ui.NewSignal(false),
+		autoUpdate:     ui.NewSignal(false),
+		aliasFrom:      ui.NewSignal(""),
+		aliasTo:        ui.NewSignal(""),
+		priceModel:     ui.NewSignal(""),
+		keyTool:        ui.NewSignal(model.Harness("")),
+		keyValue:       ui.NewSignal(""),
+		keyStep:        ui.NewSignal(""),
+		confirmRebuild: ui.NewSignal(false),
+		confirmDelete:  ui.NewSignal(false),
+		deleteWhat:     ui.NewSignal(""),
+	}
+	for i := range st.price {
+		st.price[i] = ui.NewSignal(0.0)
+	}
+	if a.d.Updates != nil {
+		st.autoUpdate.Set(a.d.Updates.Automatic())
+	}
+	return st
 }
 
 var settingGroups = []struct {
@@ -52,44 +96,57 @@ var settingGroups = []struct {
 	ic *ui.SVG
 }{{"general", icGeneral}, {"sources", icSources}, {"prices", icPrice}, {"data", icDatabase}}
 
+type setNavMatch struct{}
+
+var (
+	setNavIndicatorStyle = s.Of(
+		s.Position(s.Absolute), s.Top(0), s.Right(0), s.Bottom(0), s.Left(0), s.ZIndex(-1),
+		s.Radius(9), s.Background(colSelected),
+		ui.Animate(&ui.Transition{Animation: snappy, Match: setNavMatch{}}),
+	)
+)
+
 func (a *App) loadSettings() {
 	d := a.d
 	a.run(&a.set.job, func(ctx context.Context) func() {
-		var s settingsState
+		var sd settingsData
+		sd.ready = true
 		var errs []string
 		if d.Sources != nil {
 			var err error
-			if s.sources, err = d.Sources.List(ctx); err != nil {
+			if sd.sources, err = d.Sources.List(ctx); err != nil {
 				errs = append(errs, err.Error())
 			}
 		}
 		if d.Prices != nil {
 			var err error
-			if s.unpriced, err = d.Prices.Unpriced(ctx); err != nil {
+			if sd.unpriced, err = d.Prices.Unpriced(ctx); err != nil {
 				errs = append(errs, err.Error())
 			}
-			if s.aliases, err = d.Prices.Aliases(ctx); err != nil {
+			if sd.aliases, err = d.Prices.Aliases(ctx); err != nil {
 				errs = append(errs, err.Error())
 			}
-			if s.custom, err = d.Prices.CustomPrices(ctx); err != nil {
+			if sd.custom, err = d.Prices.CustomPrices(ctx); err != nil {
 				errs = append(errs, err.Error())
 			}
 		}
 		if d.Maint != nil {
 			var err error
-			if s.db, err = d.Maint.Info(ctx); err != nil {
+			if sd.db, err = d.Maint.Info(ctx); err != nil {
 				errs = append(errs, err.Error())
 			}
 		}
 		return func() {
 			st := &a.set
-			st.ready = true
-			st.sources, st.unpriced, st.aliases, st.custom, st.db = s.sources, s.unpriced, s.aliases, s.custom, s.db
+			st.data.Set(sd)
 			if d.Login != nil {
-				st.login = d.Login.OpenAtLogin()
+				st.login.Set(d.Login.OpenAtLogin())
+			}
+			if d.Updates != nil {
+				st.autoUpdate.Set(d.Updates.Automatic())
 			}
 			if len(errs) > 0 {
-				st.err = strings.Join(errs, "; ")
+				st.err.Set(strings.Join(errs, "; "))
 			}
 		}
 	})
@@ -98,97 +155,165 @@ func (a *App) loadSettings() {
 // act runs a settings action in the background, then shows its outcome
 // and reloads what it changed. ok is shown when it succeeds.
 func (a *App) act(ok string, work func(ctx context.Context) error) {
-	a.set.err, a.set.notice = "", ""
+	a.set.err.Set("")
+	a.set.notice.Set("")
 	a.run(&a.set.act, func(ctx context.Context) func() {
 		err := work(ctx)
 		return func() {
 			if err != nil {
-				a.set.err = err.Error()
+				a.set.err.Set(err.Error())
 			} else {
-				a.set.notice = ok
+				a.set.notice.Set(ok)
 			}
 			a.loadSettings()
 		}
 	})
 }
 
-func (a *App) settingsPage(c *ui.Context, pal palette) {
+func (a *App) settingsPage() {
 	st := &a.set
-	if st.group == "" {
-		st.group = "general"
-	}
-	ui.Row(c).Grow(1).Basis(0).FillWidth().MinHeight(0).Children(func() {
-		ui.Column(c).Width(200).FillHeight().Shrink(0).Padding(0, 10, 14, 16).Gap(10).Children(func() {
-			pageHeader(c, pal, tr("settings"), nil)
-			ui.Sidebar(c, &st.group, func() {
+	ui.Row().Style(s.Grow(1), s.Basis(0), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+		// Settings sub-navigation matching the main sidebar's sliding-pill aesthetic.
+		ui.Column().Style(s.Width(204), s.Height(s.Fill), s.NoShrink(true), s.Padding(0, 12, 14, 20), s.Gap(12)).Children(func() {
+			pageHeader(tr("settings"), nil)
+			ui.Column().Role(ui.RoleList).Label(tr("settings")).Style(s.Gap(2)).Children(func() {
 				for _, g := range settingGroups {
-					ui.SidebarItem(c, g.id, g.ic, tr("set_"+g.id))
-				}
-			}).Grow(1).Background(pal.bg).Padding(0, 0).Label(tr("settings"))
-		})
-		ui.Scroll(c.Key("set-" + st.group)).Grow(1).Basis(0).FillHeight().Children(func() {
-			ui.Column(c).Padding(44, 28, 28, 12).Gap(16).MaxWidth(960).FillWidth().AlignSelf(ui.Center).Children(func() {
-				if st.err != "" {
-					errorLine(c, pal, st.err)
-				}
-				if st.notice != "" {
-					ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(8, 10).Radius(8).Background(pal.good.Alpha(0.12)).Children(func() {
-						ui.Icon(c, icCheck).FontSize(14).TextColor(pal.good)
-						ui.Text(c, st.notice).FontSize(12).TextColor(pal.ink)
+					id, ic := g.id, g.ic
+					on := func() bool { return st.group.Get() == id }
+					ui.Row().Group().Style(navRowStyle, s.When(on, navRowActiveStyle)).OnClick(func() {
+						st.group.Set(id)
+					}).Children(func() {
+						ui.Show(on, func() {
+							ui.Box().PassThrough(true).Style(setNavIndicatorStyle)
+						})
+						ui.Icon(ic).Style(navIconStyle, s.When(on, navIconActive))
+						ui.Text(tr("set_"+id)).Style(navLabelStyle, s.When(on, navLabelActive))
 					})
-				}
-				switch st.group {
-				case "sources":
-					a.sourcesSettings(c, pal)
-				case "prices":
-					a.priceSettings(c, pal)
-				case "data":
-					a.dataSettings(c, pal)
-				default:
-					a.generalSettings(c, pal)
 				}
 			})
 		})
+		ui.Box().Style(s.Width(1), s.Height(s.Fill), s.Background(colLine), s.NoShrink(true))
+		ui.DynamicOn(st.group.Get, func(group string) {
+			ui.ScrollView().Style(s.Grow(1), s.Basis(0), s.Height(s.Fill)).Children(func() {
+				ui.Column().Style(
+					s.Padding(44, 28, 28, 24), s.Gap(16), s.MaxWidth(960),
+					s.Width(s.Fill), s.AlignSelf(s.Center),
+				).Children(func() {
+					errorBanner(st.err.Get)
+					ui.Show(func() bool { return st.notice.Get() != "" }, func() {
+						ui.Row().Style(
+							s.Gap(8), s.Align(s.Center), s.Padding(9, 12), s.Radius(9),
+							s.Background(colGood.Alpha(0.11)), s.BorderWidth(1), s.BorderColor(colGood.Alpha(0.22)),
+						).Children(func() {
+							ui.Icon(icCheck).Style(s.FontSize(14), s.TextColor(colGood), s.NoShrink(true))
+							ui.Text(st.notice).Style(s.FontSize(12), s.TextColor(colInk))
+						})
+					})
+					switch group {
+					case "sources":
+						a.sourcesSettings()
+					case "prices":
+						a.priceSettings()
+					case "data":
+						a.dataSettings()
+					default:
+						a.generalSettings()
+					}
+				})
+			})
+		})
 	})
-	a.confirmDialogs(c)
+	a.confirmDialogs()
 }
 
-// settingRow is a label with a description on the left and a control on
-// the right.
-func settingRow(c *ui.Context, pal palette, label, desc string, control func()) {
-	ui.Row(c).Gap(16).AlignItems(ui.Center).Padding(4, 0).Children(func() {
-		ui.Column(c).Gap(3).Grow(1).Basis(0).MinWidth(0).Children(func() {
-			ui.Text(c, label).FontSize(13).FontWeight(560).TextColor(pal.ink)
+// settingRow is a label with a description on the left and a control on the right.
+func settingRow(label, desc string, control func()) {
+	ui.Row().Style(s.Gap(16), s.Align(s.Center), s.Padding(4, 0)).Children(func() {
+		ui.Column().Style(s.Gap(3), s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+			ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Weight(560)), s.TextColor(colInk))
 			if desc != "" {
-				caption(c, pal, desc)
+				caption(desc)
 			}
 		})
 		control()
 	})
 }
 
-// choice is a Select over keys shown by their labels; it reports the key
-// chosen, or "" when nothing changed.
-func choice(c *ui.Context, label string, keys []string, labelOf func(string) string, current string) (string, bool) {
+// choiceSelect binds a ui.Select over fixed keys shown by labelOf.
+func choiceSelect(label string, keys []string, labelOf func(string) string, current *ui.Signal[string], width float32, onPick func(string)) {
 	labels := make([]string, len(keys))
-	sel := ""
+	labelToKey := make(map[string]string, len(keys))
 	for i, k := range keys {
-		labels[i] = labelOf(k)
-		if k == current {
-			sel = labels[i]
-		}
+		l := labelOf(k)
+		labels[i] = l
+		labelToKey[l] = k
 	}
-	if sel == "" && len(labels) > 0 {
-		sel = labels[0]
-	}
-	if ui.Select(c, &sel, labels).Label(label).Width(180).Changed() {
-		for i, l := range labels {
-			if l == sel {
-				return keys[i], true
+	resolve := func(k string) string {
+		for i, key := range keys {
+			if key == k {
+				return labels[i]
 			}
 		}
+		if len(labels) > 0 {
+			return labels[0]
+		}
+		return ""
 	}
-	return "", false
+	selLabel := ui.NewSignal(resolve(current.Peek()))
+	ui.Watch(current.Get, func(k, _ string) {
+		selLabel.Set(resolve(k))
+	})
+	ui.Select(selLabel, labels).Label(label).OnChange(func() {
+		if k, ok := labelToKey[selLabel.Peek()]; ok && k != current.Peek() {
+			current.Set(k)
+			if onPick != nil {
+				onPick(k)
+			}
+		}
+	}).Style(s.Width(width))
+}
+
+// choiceSelectDyn binds a ui.Select over a reactive list of keys.
+func choiceSelectDyn(label string, keys *ui.Memo[[]string], labelOf func(string) string, current *ui.Signal[string], width float32, onPick func(string)) {
+	labelsMemo := ui.NewMemoFunc(func() []string {
+		ks := keys.Get()
+		out := make([]string, len(ks))
+		for i, k := range ks {
+			out[i] = labelOf(k)
+		}
+		return out
+	}, slices.Equal)
+	resolve := func(k string, ks []string) string {
+		for _, key := range ks {
+			if key == k {
+				return labelOf(key)
+			}
+		}
+		if len(ks) > 0 {
+			return labelOf(ks[0])
+		}
+		return ""
+	}
+	selLabel := ui.NewSignal(resolve(current.Peek(), keys.Peek()))
+	ui.Watch(func() string {
+		return resolve(current.Get(), keys.Get())
+	}, func(l, _ string) {
+		selLabel.Set(l)
+	})
+	ui.Select(selLabel, labelsMemo).Label(label).OnChange(func() {
+		picked := selLabel.Peek()
+		for _, k := range keys.Peek() {
+			if labelOf(k) == picked {
+				if k != current.Peek() {
+					current.Set(k)
+					if onPick != nil {
+						onPick(k)
+					}
+				}
+				return
+			}
+		}
+	}).Style(s.Width(width))
 }
 
 func (a *App) setPref(key, value string) {
@@ -196,76 +321,80 @@ func (a *App) setPref(key, value string) {
 		return
 	}
 	if err := a.d.Prefs.SetPref(key, value); err != nil {
-		a.set.err = err.Error()
+		a.set.err.Set(err.Error())
 	}
 }
 
-func (a *App) generalSettings(c *ui.Context, pal palette) {
-	prefs := a.d.Prefs
-	get := func(k string) string {
-		if prefs == nil {
-			return ""
-		}
-		return prefs.Pref(k)
-	}
-	card(c, pal).Children(func() {
-		cardTitle(c, pal, tr("set_general"), nil)
-		settingRow(c, pal, tr("language"), "", func() {
-			if k, ok := choice(c, tr("language"), []string{"", "zh", "en"}, func(k string) string { return tr("lang_" + k) }, get(PrefLang)); ok {
+func (a *App) generalSettings() {
+	st := &a.set
+	card().Children(func() {
+		cardTitle(tr("set_general"), nil)
+		settingRow(tr("language"), "", func() {
+			choiceSelect(tr("language"), []string{"", "zh", "en"}, func(k string) string { return tr("lang_" + k) }, st.langPref, 180, func(k string) {
 				a.setPref(PrefLang, k)
 				setLang(k)
 				if a.d.SetLocale != nil {
 					a.d.SetLocale(k)
 				}
-			}
+			})
 		})
-		ui.Divider(c)
-		settingRow(c, pal, tr("appearance"), "", func() {
-			if k, ok := choice(c, tr("appearance"), []string{"", "light", "dark"}, func(k string) string { return tr("look_" + k) }, get(PrefAppearance)); ok {
+		ui.Divider()
+		settingRow(tr("appearance"), "", func() {
+			choiceSelect(tr("appearance"), []string{"", "light", "dark"}, func(k string) string { return tr("look_" + k) }, a.appearance, 180, func(k string) {
 				a.setPref(PrefAppearance, k)
-			}
+			})
 		})
-		ui.Divider(c)
-		settingRow(c, pal, tr("timezone"), trf("timezoneHint", systemZone()), func() {
-			if k, ok := choice(c, tr("timezone"), timezones, zoneLabel, get(PrefTimezone)); ok {
+		ui.Divider()
+		settingRow(tr("timezone"), trf("timezoneHint", systemZone()), func() {
+			choiceSelect(tr("timezone"), timezones, zoneLabel, st.tzPref, 180, func(k string) {
 				a.setPref(PrefTimezone, k)
 				a.reloadAll()
-			}
+			})
 		})
-		ui.Divider(c)
-		settingRow(c, pal, tr("currency"), tr("currencyHint"), func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				cur := get(PrefCurrency)
-				if k, ok := choice(c, tr("currency"), currencyCodes, currencyLabel, cur); ok {
+		ui.Divider()
+		settingRow(tr("currency"), tr("currencyHint"), func() {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+				choiceSelect(tr("currency"), currencyCodes, currencyLabel, st.curPref, 120, func(k string) {
 					a.setPref(PrefCurrency, k)
 					a.applyCurrency()
-				}
-				if cur != "" && cur != "USD" {
-					caption(c, pal, "1 USD =")
-					if ui.NumberInput(c, &a.set.fxRate, 0.0001, 1e6, 0.01).Width(110).Changed() && a.set.fxRate > 0 {
-						a.setPref(PrefFXRate, strconv.FormatFloat(a.set.fxRate, 'f', -1, 64))
-						a.applyCurrency()
-					}
-					caption(c, pal, cur)
-				}
+				})
+				ui.Show(func() bool {
+					cur := st.curPref.Get()
+					return cur != "" && cur != "USD"
+				}, func() {
+					caption("1 USD =")
+					ui.NumberInput(st.fxRate, 0.0001, 1e6, 0.01).OnChange(func() {
+						v := st.fxRate.Peek()
+						if v > 0 {
+							a.setPref(PrefFXRate, strconv.FormatFloat(v, 'f', -1, 64))
+							a.applyCurrency()
+						}
+					}).Style(s.Width(116))
+					caption(st.curPref)
+				})
 			})
 		})
-		ui.Divider(c)
+		ui.Divider()
 		if a.d.Login != nil {
-			settingRow(c, pal, tr("openAtLogin"), tr("openAtLoginHint"), func() {
-				if ui.Switch(c, &a.set.login).Changed() {
-					on := a.set.login
+			settingRow(tr("openAtLogin"), tr("openAtLoginHint"), func() {
+				ui.Switch(st.login, "").Label(tr("openAtLogin")).OnChange(func() {
+					on := st.login.Peek()
 					a.act(tr("saved"), func(context.Context) error { return a.d.Login.SetOpenAtLogin(on) })
-				}
+				})
 			})
-			ui.Divider(c)
+			ui.Divider()
 		}
-		settingRow(c, pal, tr("trayTitle"), tr("trayTitleHint"), func() {
-			sel := trayItems(get(PrefTrayTitle))
-			ui.Row(c).Gap(12).Children(func() {
-				for _, it := range trayTitleItems {
-					on := slices.Contains(sel, it)
-					if ui.Checkbox(c.Key("tt"+it), &on, tr("tray_"+it)).Changed() {
+		settingRow(tr("trayTitle"), tr("trayTitleHint"), func() {
+			ui.Row().Style(s.Gap(12), s.Wrap(true)).Children(func() {
+				for _, item := range trayTitleItems {
+					it := item
+					checked := ui.NewSignal(slices.Contains(trayItems(st.trayPref.Peek()), it))
+					ui.Watch(st.trayPref.Get, func(v, _ string) {
+						checked.Set(slices.Contains(trayItems(v), it))
+					})
+					ui.Checkbox(checked, tr("tray_"+it)).OnChange(func() {
+						on := checked.Peek()
+						sel := trayItems(st.trayPref.Peek())
 						var next []string
 						for _, x := range trayTitleItems {
 							if (x == it && on) || (x != it && slices.Contains(sel, x)) {
@@ -276,197 +405,215 @@ func (a *App) generalSettings(c *ui.Context, pal palette) {
 						if v == "" {
 							v = "none"
 						}
+						st.trayPref.Set(v)
 						a.setPref(PrefTrayTitle, v)
 						a.updateTray()
-					}
+					})
 				}
 			})
 		})
 	})
-	card(c, pal).Children(func() {
-		cardTitle(c, pal, tr("about"), nil)
-		settingRow(c, pal, "MyToken", tr("aboutHint"), func() {
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				caption(c, pal, a.d.Version)
+	card().Children(func() {
+		cardTitle(tr("about"), nil)
+		settingRow("MyToken", tr("aboutHint"), func() {
+			ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
+				caption(a.d.Version).Style(tabularStyle)
 				if u := a.d.Updates; u != nil && u.Enabled() {
-					if ui.Button(c, tr("checkUpdates")).Clicked() {
-						u.Check()
-					}
+					ui.Button(tr("checkUpdates")).OnClick(u.Check)
 				}
 			})
 		})
 		if u := a.d.Updates; u != nil {
-			ui.Divider(c)
+			ui.Divider()
 			if u.Enabled() {
-				settingRow(c, pal, tr("autoUpdate"), tr("autoUpdateHint"), func() {
-					on := u.Automatic()
-					if ui.Switch(c, &on).Changed() {
-						u.SetAutomatic(on)
-					}
+				settingRow(tr("autoUpdate"), tr("autoUpdateHint"), func() {
+					ui.Switch(st.autoUpdate, "").Label(tr("autoUpdate")).OnChange(func() {
+						u.SetAutomatic(st.autoUpdate.Peek())
+					})
 				})
 			} else {
-				settingRow(c, pal, tr("autoUpdate"), tr("noSelfUpdate"), func() {})
+				settingRow(tr("autoUpdate"), tr("noSelfUpdate"), func() {})
 			}
 		}
-		ui.Divider(c)
-		settingRow(c, pal, tr("pricesFrom"), tr("pricesFromHint"), func() {
+		ui.Divider()
+		settingRow(tr("pricesFrom"), tr("pricesFromHint"), func() {
 			if a.d.Prices != nil {
 				info := a.d.Prices.Catalog()
-				caption(c, pal, trf("catalogInfo", catalogVersion(info.Version), info.Models))
+				caption(trf("catalogInfo", catalogVersion(info.Version), info.Models)).Style(tabularStyle)
 			}
 		})
 	})
 }
 
-func (a *App) sourcesSettings(c *ui.Context, pal palette) {
+func (a *App) sourcesSettings() {
 	st := &a.set
 	if a.d.Sources == nil {
-		emptyState(c, pal, tr("unavailable"), "")
+		emptyState(tr("unavailable"), "")
 		return
 	}
-	var found, missing []Source
-	for _, s := range st.sources {
-		// Only tools whose folder is there (found, or chosen) are listed.
-		if s.Detected || s.Override != "" {
-			found = append(found, s)
-		} else {
-			missing = append(missing, s)
+	foundMemo := ui.NewMemoFunc(func() []Source {
+		var out []Source
+		for _, src := range st.data.Get().sources {
+			if src.Detected || src.Override != "" {
+				out = append(out, src)
+			}
 		}
-	}
-	card(c, pal).Gap(6).Children(func() {
-		cardTitle(c, pal, trn("sourcesFound", len(found)), func() {
-			if ui.Button(c, tr("rescan")).Disabled(st.act.running).Clicked() {
+		return out
+	}, nil)
+	missingMemo := ui.NewMemoFunc(func() []Source {
+		var out []Source
+		for _, src := range st.data.Get().sources {
+			if !src.Detected && src.Override == "" {
+				out = append(out, src)
+			}
+		}
+		return out
+	}, nil)
+
+	card().Style(s.Gap(6)).Children(func() {
+		cardTitleDyn(func() string { return trn("sourcesFound", len(foundMemo.Get())) }, func() {
+			ui.Button(tr("rescan")).Disabled(st.actRunning).OnClick(func() {
 				a.act(tr("rescanDone"), a.d.Sources.Rescan)
+			})
+		})
+		caption(tr("sourcesHint"))
+		ui.Show(func() bool { return !st.data.Get().ready }, func() {
+			caption(tr("loading"))
+		})
+		ui.Dynamic(func() {
+			found := foundMemo.Get()
+			for i, src := range found {
+				if i > 0 {
+					ui.Divider()
+				}
+				a.sourceRow(src)
 			}
 		})
-		caption(c, pal, tr("sourcesHint"))
-		if !st.ready {
-			caption(c, pal, tr("loading"))
-		}
-		for i, s := range found {
-			if i > 0 {
-				ui.Divider(c)
-			}
-			a.sourceRow(c.Key(string(s.Harness)), pal, s)
-		}
 	})
 	// The tools not found here: how to get them, or where they are.
-	if len(missing) > 0 {
-		a.installCard(c, pal, missing)
-	}
+	ui.Show(func() bool { return len(missingMemo.Get()) > 0 }, func() {
+		a.installCard(missingMemo)
+	})
 }
 
-func (a *App) sourceRow(c *ui.Context, pal palette, s Source) {
+func (a *App) sourceRow(src Source) {
 	st := &a.set
 	now := a.now()
-	h := s.Harness
-	ui.Row(c).Gap(12).AlignItems(ui.Center).Padding(6, 0).Children(func() {
-		toolBadge(c, h, 28)
-		ui.Column(c).Gap(3).Grow(1).Basis(0).MinWidth(0).Children(func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, h.DisplayName()).FontSize(13.5).FontWeight(600).TextColor(pal.ink)
+	h := src.Harness
+	ui.Row().Style(s.Gap(12), s.Align(s.Center), s.Padding(6, 0)).Children(func() {
+		toolBadge(h, 28)
+		ui.Column().Style(s.Gap(3), s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+				ui.Text(h.DisplayName()).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(colInk))
 				switch {
-				case s.Problem != "":
-					pill(c, tr("srcProblem"), pal.warn, pal.warn.Alpha(0.14))
-				case s.Override != "":
-					pill(c, tr("srcCustom"), pal.accent, pal.accent.Alpha(0.12))
-				case s.Detected:
-					pill(c, tr("srcDetected"), pal.good, pal.good.Alpha(0.14))
+				case src.Problem != "":
+					pill(tr("srcProblem"), colWarn, colWarn.Alpha(0.14))
+				case src.Override != "":
+					pill(tr("srcCustom"), colAccent, colAccent.Alpha(0.12))
+				case src.Detected:
+					pill(tr("srcDetected"), colGood, colGood.Alpha(0.14))
 				}
 			})
-			dir := strings.Join(s.Roots, ", ")
-			if s.Override != "" {
-				dir = s.Override
+			dir := strings.Join(src.Roots, ", ")
+			if src.Override != "" {
+				dir = src.Override
 			}
 			if dir != "" {
-				caption(c, pal, dir).FontSize(11).SingleLine().Ellipsis("…")
+				caption(dir).Style(s.FontSize(11), s.SingleLine(true), s.Ellipsis("…"))
 			}
-			if s.Problem != "" {
-				caption(c, pal, s.Problem).FontSize(11).TextColor(pal.warn)
-			} else if s.Requests > 0 {
-				caption(c, pal, trf("srcStats", fmtInt(s.Requests), fmtAgo(now, s.LastSeen))).FontSize(11)
+			if src.Problem != "" {
+				caption(src.Problem).Style(s.FontSize(11), s.TextColor(colWarn))
+			} else if src.Requests > 0 {
+				caption(trf("srcStats", fmtInt(src.Requests), fmtAgo(now, src.LastSeen))).Style(s.FontSize(11), tabularStyle)
 			}
-			if s.NeedsKey {
-				if st.keyTool == s.Harness {
-					a.dbKeyEditor(c, pal, s)
-				} else {
-					a.dbKeyStatus(c, pal, s)
-				}
+			if src.NeedsKey {
+				ui.Show(func() bool { return st.keyTool.Get() == h }, func() {
+					a.dbKeyEditor(src)
+				}, func() {
+					a.dbKeyStatus(src)
+				})
 			}
 		})
 		// A folder is only asked for when detection missed the tool, or to
 		// change one the user chose before.
-		if a.d.PickFolder != nil && (!s.Detected || s.Override != "" || s.Problem != "") {
-			if ui.Button(c, tr("chooseDir")).Disabled(st.act.running).Clicked() {
-				start := s.Override
-				if start == "" && len(s.Roots) > 0 {
-					start = s.Roots[0]
+		if a.d.PickFolder != nil && (!src.Detected || src.Override != "" || src.Problem != "") {
+			ui.Button(tr("chooseDir")).Disabled(st.actRunning).OnClick(func() {
+				start := src.Override
+				if start == "" && len(src.Roots) > 0 {
+					start = src.Roots[0]
 				}
 				if dir, ok := a.d.PickFolder(start); ok {
 					a.act(trf("dirSet", h.DisplayName()), func(ctx context.Context) error {
 						return a.d.Sources.SetRoot(ctx, h, dir)
 					})
 				}
-			}
+			})
 		}
-		if s.Override != "" {
-			if ui.Button(c, tr("autoDir")).Disabled(st.act.running).Clicked() {
+		if src.Override != "" {
+			ui.Button(tr("autoDir")).Disabled(st.actRunning).OnClick(func() {
 				a.act(trf("dirAuto", h.DisplayName()), func(ctx context.Context) error {
 					return a.d.Sources.SetRoot(ctx, h, "")
 				})
-			}
+			})
 		}
 		// The button opens the field below; while it is open the field's own
 		// Save and Cancel are the actions.
-		if s.NeedsKey && st.keyTool != h {
-			if !s.HasKey && traekey.Supported() {
-				// The key exists only in memory, so reading it from the tool is
-				// the whole job; the field below is the fallback for a machine
-				// where that cannot work.
-				if ui.Button(c, tr("authRead")).Disabled(st.act.running).Clicked() {
-					a.captureKey(h)
-				}
-			} else {
-				label := tr("setDbKey")
-				if s.HasKey {
-					label = tr("changeDbKey")
-				}
-				if ui.Button(c, label).Disabled(st.act.running).Clicked() {
-					if st.keyTool == h {
-						st.keyTool, st.keyValue = "", ""
-					} else {
-						st.keyTool, st.keyValue = h, ""
+		if src.NeedsKey {
+			ui.Show(func() bool { return st.keyTool.Get() != h }, func() {
+				if !src.HasKey && traekey.Supported() {
+					ui.Button(tr("authRead")).Disabled(st.actRunning).OnClick(func() {
+						a.captureKey(h)
+					})
+				} else {
+					label := tr("setDbKey")
+					if src.HasKey {
+						label = tr("changeDbKey")
 					}
+					ui.Button(label).Disabled(st.actRunning).OnClick(func() {
+						if st.keyTool.Peek() == h {
+							st.keyTool.Set("")
+							st.keyValue.Set("")
+						} else {
+							st.keyTool.Set(h)
+							st.keyValue.Set("")
+						}
+					})
 				}
-			}
+			})
 		}
-		on := s.Enabled
-		if ui.Switch(c, &on).Label(h.DisplayName()).Disabled(st.act.running).Changed() {
-			// Show the change at once; the reload confirms it.
-			for i := range st.sources {
-				if st.sources[i].Harness == h {
-					st.sources[i].Enabled = on
+		enabled := ui.NewSignal(src.Enabled)
+		ui.Switch(enabled, "").Label(h.DisplayName()).Disabled(st.actRunning).OnChange(func() {
+			on := enabled.Peek()
+			// Reflect immediately; reload confirms it.
+			cur := st.data.Peek()
+			srcs := slices.Clone(cur.sources)
+			for i := range srcs {
+				if srcs[i].Harness == h {
+					srcs[i].Enabled = on
 				}
 			}
+			cur.sources = srcs
+			st.data.Set(cur)
 			a.act("", func(ctx context.Context) error {
 				return a.d.Sources.SetEnabled(ctx, h, on)
 			})
-		}
+		})
 	})
 }
 
 // dbKeyStatus says where the key stands: stored, being fetched, or missing with
 // a note that fetching it is one click away.
-func (a *App) dbKeyStatus(c *ui.Context, pal palette, s Source) {
+func (a *App) dbKeyStatus(src Source) {
 	st := &a.set
-	switch {
-	case s.HasKey:
-		caption(c, pal, tr("dbKeyStored")).FontSize(11).TextColor(pal.good)
-	case st.act.running && st.keyStep != "":
-		caption(c, pal, stepText(st.keyStep)).FontSize(11).TextColor(pal.accent).SingleLine().Ellipsis("…")
-	default:
-		caption(c, pal, tr("authHint")).FontSize(11)
+	if src.HasKey {
+		caption(tr("dbKeyStored")).Style(s.FontSize(11), s.TextColor(colGood))
+		return
 	}
+	ui.Show(func() bool { return st.actRunning.Get() && st.keyStep.Get() != "" }, func() {
+		caption(func() string { return stepText(st.keyStep.Get()) }).Style(s.FontSize(11), s.TextColor(colAccent), s.SingleLine(true), s.Ellipsis("…"))
+	}, func() {
+		caption(tr("authHint")).Style(s.FontSize(11))
+	})
 }
 
 // captureKey asks the tool for its own key. It opens the tool, reads the key out
@@ -475,18 +622,21 @@ func (a *App) dbKeyStatus(c *ui.Context, pal palette, s Source) {
 // recovers one can still be pasted.
 func (a *App) captureKey(h model.Harness) {
 	st := &a.set
-	st.keyStep, st.err, st.notice = "", "", ""
+	st.keyStep.Set("")
+	st.err.Set("")
+	st.notice.Set("")
 	a.run(&st.act, func(ctx context.Context) func() {
 		err := a.d.Sources.CaptureKey(ctx, h, func(step string) {
-			a.post(func() { st.keyStep = step })
+			a.post(func() { st.keyStep.Set(step) })
 		})
 		return func() {
-			st.keyStep = ""
+			st.keyStep.Set("")
 			if err != nil {
-				st.err = err.Error()
-				st.keyTool, st.keyValue = h, ""
+				st.err.Set(err.Error())
+				st.keyTool.Set(h)
+				st.keyValue.Set("")
 			} else {
-				st.notice = trf("authDone", h.DisplayName())
+				st.notice.Set(trf("authDone", h.DisplayName()))
 			}
 			a.loadSettings()
 		}
@@ -512,136 +662,177 @@ func stepText(step string) string {
 }
 
 // dbKeyEditor renders the one-line field where a user pastes the key an
-// encrypted tool needs. The key is proved against the database before it is
-// stored, so a typo is refused here instead of turning into an empty scan.
-func (a *App) dbKeyEditor(c *ui.Context, pal palette, s Source) {
+// encrypted tool needs.
+func (a *App) dbKeyEditor(src Source) {
 	st := &a.set
-	h := s.Harness
-	if st.keyTool != h {
-		return
-	}
-	ui.TextInput(c, &st.keyValue).Placeholder(tr("dbKeyPlaceholder")).Label(tr("setDbKey")).FillWidth()
-	caption(c, pal, tr("dbKeyHint")).FontSize(11)
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		if ui.Button(c, tr("save")).Disabled(st.act.running).Clicked() {
-			key := strings.TrimSpace(st.keyValue)
-			st.keyTool, st.keyValue = "", ""
-			a.act(trf("dbKeySet", h.DisplayName()), func(ctx context.Context) error {
-				return a.d.Sources.SetKey(ctx, h, key)
-			})
-		}
-		if ui.Button(c, tr("cancel")).Clicked() {
-			st.keyTool, st.keyValue = "", ""
-		}
-		if s.HasKey {
-			if ui.Button(c, tr("clearDbKey")).Disabled(st.act.running).Clicked() {
-				st.keyTool, st.keyValue = "", ""
-				a.act(trf("dbKeyCleared", h.DisplayName()), func(ctx context.Context) error {
-					return a.d.Sources.SetKey(ctx, h, "")
-				})
-			}
-		}
-	})
-}
-
-func (a *App) priceSettings(c *ui.Context, pal palette) {
-	st := &a.set
-	p := a.d.Prices
-	if p == nil {
-		emptyState(c, pal, tr("unavailable"), "")
-		return
-	}
-	card(c, pal).Children(func() {
-		cardTitle(c, pal, tr("pricesFrom"), nil)
-		info := p.Catalog()
-		caption(c, pal, tr("pricesFromHint"))
-		caption(c, pal, trf("catalogInfo", catalogVersion(info.Version), info.Models))
-	})
-	card(c, pal).Gap(8).Children(func() {
-		cardTitle(c, pal, trf("unpricedModels", len(st.unpriced)), nil)
-		if len(st.unpriced) == 0 {
-			caption(c, pal, tr("allPriced"))
-			return
-		}
-		caption(c, pal, tr("unpricedHint"))
-		for i, u := range st.unpriced {
-			if i > 0 {
-				ui.Divider(c)
-			}
-			ui.Column(c.Key(u.Provider+"/"+u.Model)).Gap(6).Padding(4, 0).Children(func() {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, u.Model).FontSize(13).FontWeight(600).TextColor(pal.ink).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
-					if u.Provider != "" {
-						caption(c, pal, u.Provider)
-					}
-					ui.Spacer(c)
-					caption(c, pal, trf("rankSub", fmtTokens(u.Tokens), fmtInt(u.Requests))).NoWrap()
-				})
-				ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-					for _, sug := range u.Suggestions {
-						if ui.Button(c.Key(sug), trf("priceAs", sug)).Disabled(st.act.running).Clicked() {
-							a.addAlias(query.ModelAlias{From: u.Model, To: sug, Provider: u.Provider})
-						}
-					}
-					if ui.Button(c, tr("customPrice")).Clicked() {
-						st.priceModel = u.Model
-					}
+	h := src.Harness
+	ui.Column().Style(s.Gap(6), s.Padding(4, 0, 0, 0)).Children(func() {
+		ui.TextInput(st.keyValue).Placeholder(tr("dbKeyPlaceholder")).Label(tr("setDbKey")).Style(s.Width(s.Fill))
+		caption(tr("dbKeyHint")).Style(s.FontSize(11))
+		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.PrimaryButton(tr("save")).Disabled(st.actRunning).OnClick(func() {
+				key := strings.TrimSpace(st.keyValue.Peek())
+				st.keyTool.Set("")
+				st.keyValue.Set("")
+				a.act(trf("dbKeySet", h.DisplayName()), func(ctx context.Context) error {
+					return a.d.Sources.SetKey(ctx, h, key)
 				})
 			})
-		}
-	})
-	card(c, pal).Gap(8).Children(func() {
-		cardTitle(c, pal, tr("aliases"), nil)
-		caption(c, pal, tr("aliasesHint"))
-		for _, al := range st.aliases {
-			ui.Row(c.Key(al.From)).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, al.From).FontSize(13).TextColor(pal.ink).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
-				caption(c, pal, "→")
-				ui.Text(c, al.To).FontSize(13).FontWeight(600).TextColor(pal.ink).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
-				ui.Spacer(c)
-				if ui.Button(c, tr("delete")).Disabled(st.act.running).Clicked() {
-					st.deleteWhat, st.confirmDelete = "alias:"+al.From, true
-				}
+			ui.Button(tr("cancel")).OnClick(func() {
+				st.keyTool.Set("")
+				st.keyValue.Set("")
 			})
-		}
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.TextInput(c, &st.aliasFrom).Placeholder(tr("aliasFrom")).Label(tr("aliasFrom")).Grow(1).Basis(0)
-			caption(c, pal, "→")
-			names := a.catalogMatches(st.aliasTo)
-			ui.Autocomplete(c, &st.aliasTo, names).Placeholder(tr("aliasTo")).Label(tr("aliasTo")).Grow(1).Basis(0)
-			if ui.PrimaryButton(c, tr("add")).Disabled(st.act.running || strings.TrimSpace(st.aliasFrom) == "" || strings.TrimSpace(st.aliasTo) == "").Clicked() {
-				a.addAlias(query.ModelAlias{From: strings.TrimSpace(st.aliasFrom), To: strings.TrimSpace(st.aliasTo)})
+			if src.HasKey {
+				ui.Button(tr("clearDbKey")).Disabled(st.actRunning).Style(dangerBtnStyle).OnClick(func() {
+					st.keyTool.Set("")
+					st.keyValue.Set("")
+					a.act(trf("dbKeyCleared", h.DisplayName()), func(ctx context.Context) error {
+						return a.d.Sources.SetKey(ctx, h, "")
+					})
+				})
 			}
 		})
 	})
-	card(c, pal).Gap(8).Children(func() {
-		cardTitle(c, pal, tr("customPrices"), nil)
-		caption(c, pal, tr("customPricesHint"))
-		for _, cp := range st.custom {
-			ui.Row(c.Key(cp.Model)).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, cp.Model).FontSize(13).FontWeight(600).TextColor(pal.ink).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
-				ui.Spacer(c)
-				caption(c, pal, trf("priceLine", trimZero(fmtF(cp.Input)), trimZero(fmtF(cp.Output)), trimZero(fmtF(cp.CacheRead)), trimZero(fmtF(cp.CacheWrite)))).FontFeatures("tnum").NoWrap()
-				if ui.Button(c, tr("delete")).Disabled(st.act.running).Clicked() {
-					st.deleteWhat, st.confirmDelete = "price:"+cp.Model, true
+}
+
+func (a *App) priceSettings() {
+	st := &a.set
+	p := a.d.Prices
+	if p == nil {
+		emptyState(tr("unavailable"), "")
+		return
+	}
+	card().Children(func() {
+		cardTitle(tr("pricesFrom"), nil)
+		info := p.Catalog()
+		caption(tr("pricesFromHint"))
+		caption(trf("catalogInfo", catalogVersion(info.Version), info.Models)).Style(tabularStyle)
+	})
+	card().Style(s.Gap(8)).Children(func() {
+		cardTitleDyn(func() string { return trf("unpricedModels", len(st.data.Get().unpriced)) }, nil)
+		ui.Dynamic(func() {
+			unpriced := st.data.Get().unpriced
+			if len(unpriced) == 0 {
+				caption(tr("allPriced"))
+				return
+			}
+			caption(tr("unpricedHint"))
+			for i, item := range unpriced {
+				u := item
+				if i > 0 {
+					ui.Divider()
 				}
-			})
-		}
-		ui.Column(c).Gap(8).Padding(8, 0, 0, 0).Children(func() {
-			ui.TextInput(c, &st.priceModel).Placeholder(tr("model")).Label(tr("model")).FillWidth()
-			ui.Row(c).Gap(8).Children(func() {
-				for i, k := range []string{"input", "output", "cacheRead", "cacheWrite"} {
-					ui.Column(c.Key(k)).Gap(4).Grow(1).Basis(0).Children(func() {
-						caption(c, pal, tr(k)+" $/M").FontSize(11)
-						ui.NumberInput(c, &st.price[i], 0, 1000, 0.05).Label(tr(k)).FillWidth()
+				ui.Column().Style(s.Gap(6), s.Padding(4, 0)).Children(func() {
+					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.Text(u.Model).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colInk), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
+						if u.Provider != "" {
+							caption(u.Provider)
+						}
+						ui.Spacer()
+						caption(trf("rankSub", fmtTokens(u.Tokens), fmtInt(u.Requests))).Style(s.NoWrap(true), tabularStyle)
+					})
+					ui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+						for _, sg := range u.Suggestions {
+							sug := sg
+							ui.Button(trf("priceAs", sug)).Disabled(st.actRunning).OnClick(func() {
+								a.addAlias(query.ModelAlias{From: u.Model, To: sug, Provider: u.Provider})
+							})
+						}
+						ui.Button(tr("customPrice")).OnClick(func() {
+							st.priceModel.Set(u.Model)
+						})
+					})
+				})
+			}
+		})
+	})
+	card().Style(s.Gap(10)).Children(func() {
+		cardTitle(tr("aliases"), nil)
+		caption(tr("aliasesHint"))
+		ui.Dynamic(func() {
+			aliases := st.data.Get().aliases
+			if len(aliases) == 0 {
+				return
+			}
+			ui.Column().Style(s.Gap(6)).Children(func() {
+				for _, item := range aliases {
+					al := item
+					ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Padding(3, 0)).Children(func() {
+						ui.Text(al.From).Style(s.FontSize(13), s.TextColor(colInk), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
+						caption("→")
+						ui.Text(al.To).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colInk), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
+						ui.Spacer()
+						ui.Button(tr("delete")).Disabled(st.actRunning).Style(dangerBtnStyle).OnClick(func() {
+							st.deleteWhat.Set("alias:" + al.From)
+							st.confirmDelete.Set(true)
+						})
 					})
 				}
 			})
-			ui.Row(c).Children(func() {
-				ui.Spacer(c)
-				if ui.PrimaryButton(c, tr("savePrice")).Disabled(st.act.running || strings.TrimSpace(st.priceModel) == "").Clicked() {
-					a.addCustomPrice(CustomPrice{Model: strings.TrimSpace(st.priceModel), Input: st.price[0], Output: st.price[1], CacheRead: st.price[2], CacheWrite: st.price[3]})
+			ui.Divider()
+		})
+		suggestions := ui.NewMemoFunc(func() []string {
+			return a.catalogMatches(st.aliasTo.Get())
+		}, slices.Equal)
+		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.TextInput(st.aliasFrom).Placeholder(tr("aliasFrom")).Label(tr("aliasFrom")).Style(s.Grow(1), s.Basis(0))
+			caption("→")
+			ui.Autocomplete(st.aliasTo, suggestions).Placeholder(tr("aliasTo")).Label(tr("aliasTo")).Style(s.Grow(1), s.Basis(0))
+			ui.PrimaryButton(tr("add")).Disabled(func() bool {
+				return st.actRunning.Get() || strings.TrimSpace(st.aliasFrom.Get()) == "" || strings.TrimSpace(st.aliasTo.Get()) == ""
+			}).OnClick(func() {
+				a.addAlias(query.ModelAlias{From: strings.TrimSpace(st.aliasFrom.Peek()), To: strings.TrimSpace(st.aliasTo.Peek())})
+			})
+		})
+	})
+	card().Style(s.Gap(10)).Children(func() {
+		cardTitle(tr("customPrices"), nil)
+		caption(tr("customPricesHint"))
+		ui.Dynamic(func() {
+			custom := st.data.Get().custom
+			if len(custom) == 0 {
+				return
+			}
+			ui.Column().Style(s.Gap(6)).Children(func() {
+				for _, item := range custom {
+					cp := item
+					ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Padding(3, 0)).Children(func() {
+						ui.Text(cp.Model).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colInk), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
+						ui.Spacer()
+						caption(trf("priceLine", trimZero(fmtF(cp.Input)), trimZero(fmtF(cp.Output)), trimZero(fmtF(cp.CacheRead)), trimZero(fmtF(cp.CacheWrite)))).Style(tabularStyle, s.NoWrap(true))
+						ui.Button(tr("delete")).Disabled(st.actRunning).Style(dangerBtnStyle).OnClick(func() {
+							st.deleteWhat.Set("price:" + cp.Model)
+							st.confirmDelete.Set(true)
+						})
+					})
 				}
+			})
+			ui.Divider()
+		})
+		ui.Column().Style(s.Gap(10), s.Padding(2, 0, 0, 0)).Children(func() {
+			ui.TextInput(st.priceModel).Placeholder(tr("model")).Label(tr("model")).Style(s.Width(s.Fill))
+			ui.Row().Style(s.Gap(8)).Children(func() {
+				for i, k := range []string{"input", "output", "cacheRead", "cacheWrite"} {
+					idx := i
+					ui.Column().Style(s.Gap(4), s.Grow(1), s.Basis(0)).Children(func() {
+						caption(tr(k) + " $/M").Style(s.FontSize(11))
+						ui.NumberInput(st.price[idx], 0, 1000, 0.05).Label(tr(k)).Style(s.Width(s.Fill))
+					})
+				}
+			})
+			ui.Row().Children(func() {
+				ui.Spacer()
+				ui.PrimaryButton(tr("savePrice")).Disabled(func() bool {
+					return st.actRunning.Get() || strings.TrimSpace(st.priceModel.Get()) == ""
+				}).OnClick(func() {
+					a.addCustomPrice(CustomPrice{
+						Model:      strings.TrimSpace(st.priceModel.Peek()),
+						Input:      st.price[0].Peek(),
+						Output:     st.price[1].Peek(),
+						CacheRead:  st.price[2].Peek(),
+						CacheWrite: st.price[3].Peek(),
+					})
+				})
 			})
 		})
 	})
@@ -660,10 +851,10 @@ func (a *App) catalogMatches(q string) []string {
 
 func (a *App) addAlias(al query.ModelAlias) {
 	st := &a.set
-	// A new alias of the same model replaces the old one.
-	list := slices.DeleteFunc(slices.Clone(st.aliases), func(x query.ModelAlias) bool { return x.From == al.From })
+	list := slices.DeleteFunc(slices.Clone(st.data.Peek().aliases), func(x query.ModelAlias) bool { return x.From == al.From })
 	list = append(list, al)
-	st.aliasFrom, st.aliasTo = "", ""
+	st.aliasFrom.Set("")
+	st.aliasTo.Set("")
 	a.act(trf("aliasAdded", al.From, al.To), func(ctx context.Context) error {
 		return a.d.Prices.SetAliases(ctx, list)
 	})
@@ -671,100 +862,112 @@ func (a *App) addAlias(al query.ModelAlias) {
 
 func (a *App) addCustomPrice(cp CustomPrice) {
 	st := &a.set
-	list := slices.DeleteFunc(slices.Clone(st.custom), func(x CustomPrice) bool { return x.Model == cp.Model })
+	list := slices.DeleteFunc(slices.Clone(st.data.Peek().custom), func(x CustomPrice) bool { return x.Model == cp.Model })
 	list = append(list, cp)
-	st.priceModel, st.price = "", [4]float64{}
+	st.priceModel.Set("")
+	for i := range st.price {
+		st.price[i].Set(0)
+	}
 	a.act(trf("priceSaved", cp.Model), func(ctx context.Context) error {
 		return a.d.Prices.SetCustomPrices(ctx, list)
 	})
 }
 
-func (a *App) dataSettings(c *ui.Context, pal palette) {
+func (a *App) dataSettings() {
 	st := &a.set
 	m := a.d.Maint
 	if m == nil {
-		emptyState(c, pal, tr("unavailable"), "")
+		emptyState(tr("unavailable"), "")
 		return
 	}
-	db := st.db
-	card(c, pal).Children(func() {
-		cardTitle(c, pal, tr("database"), func() {
-			if a.d.Reveal != nil && db.Path != "" {
-				if ui.Button(c, tr("reveal")).Clicked() {
-					a.d.Reveal(db.Path)
-				}
-			}
-		})
-		caption(c, pal, db.Path).SingleLine().Ellipsis("…")
-		ui.Row(c).Gap(12).Children(func() {
-			kpi(c, pal, tr("dbSize"), fmtBytes(db.Bytes))
-			kpi(c, pal, tr("requests"), fmtInt(db.Events))
-			kpi(c, pal, tr("sessionsN"), fmtInt(db.Sessions))
-		})
-		if !db.Oldest.IsZero() {
-			caption(c, pal, trf("dbRange", fmtDateYear(db.Oldest), fmtDateYear(db.Newest)))
-		}
-	})
-	card(c, pal).Children(func() {
-		cardTitle(c, pal, tr("maintenance"), nil)
-		if a.d.Sources != nil {
-			settingRow(c, pal, tr("rescan"), tr("rescanHint"), func() {
-				if ui.Button(c, tr("rescan")).Disabled(st.act.running).Clicked() {
-					a.act(tr("rescanDone"), a.d.Sources.Rescan)
-				}
+	card().Children(func() {
+		cardTitle(tr("database"), func() {
+			ui.Show(func() bool { return a.d.Reveal != nil && st.data.Get().db.Path != "" }, func() {
+				ui.Button(tr("reveal")).OnClick(func() {
+					a.d.Reveal(st.data.Peek().db.Path)
+				})
 			})
-			ui.Divider(c)
+		})
+		caption(func() string { return st.data.Get().db.Path }).Style(s.SingleLine(true), s.Ellipsis("…"))
+		ui.Row().Style(s.Gap(12)).Children(func() {
+			kpiInset(tr("dbSize"), func() string { return fmtBytes(st.data.Get().db.Bytes) })
+			kpiInset(tr("requests"), func() string { return fmtInt(st.data.Get().db.Events) })
+			kpiInset(tr("sessionsN"), func() string { return fmtInt(st.data.Get().db.Sessions) })
+		})
+		ui.Show(func() bool { return !st.data.Get().db.Oldest.IsZero() }, func() {
+			caption(func() string {
+				db := st.data.Get().db
+				return trf("dbRange", fmtDateYear(db.Oldest), fmtDateYear(db.Newest))
+			})
+		})
+	})
+	card().Children(func() {
+		cardTitle(tr("maintenance"), nil)
+		if a.d.Sources != nil {
+			settingRow(tr("rescan"), tr("rescanHint"), func() {
+				ui.Button(tr("rescan")).Disabled(st.actRunning).OnClick(func() {
+					a.act(tr("rescanDone"), a.d.Sources.Rescan)
+				})
+			})
+			ui.Divider()
 		}
 		if a.d.Export != nil && a.d.SaveFile != nil {
-			settingRow(c, pal, tr("export"), tr("exportHint"), func() {
-				if ui.Button(c, tr("exportCSV")).Disabled(st.act.running).Clicked() {
+			settingRow(tr("export"), tr("exportHint"), func() {
+				ui.Button(tr("exportCSV")).Disabled(st.actRunning).OnClick(func() {
 					if path, ok := a.d.SaveFile("mytoken-requests-" + a.now().Format("20060102") + ".csv"); ok {
 						a.act(trf("exported", path), func(ctx context.Context) error { return a.d.Export.Export(ctx, path) })
 					}
-				}
+				})
 			})
-			ui.Divider(c)
+			ui.Divider()
 		}
-		settingRow(c, pal, tr("compact"), tr("compactHint"), func() {
-			if ui.Button(c, tr("compact")).Disabled(st.act.running).Clicked() {
+		settingRow(tr("compact"), tr("compactHint"), func() {
+			ui.Button(tr("compact")).Disabled(st.actRunning).OnClick(func() {
 				a.act(tr("compactDone"), m.Compact)
-			}
-		})
-		ui.Divider(c)
-		settingRow(c, pal, tr("rebuild"), tr("rebuildHint"), func() {
-			if ui.Button(c, tr("rebuild")).Disabled(st.act.running).Clicked() {
-				st.confirmRebuild = true
-			}
-		})
-		if st.act.running {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Spinner(c)
-				caption(c, pal, tr("working"))
 			})
-		}
+		})
+		ui.Divider()
+		settingRow(tr("rebuild"), tr("rebuildHint"), func() {
+			ui.Button(tr("rebuild")).Disabled(st.actRunning).Style(dangerBtnStyle).OnClick(func() {
+				st.confirmRebuild.Set(true)
+			})
+		})
+		ui.Show(st.actRunning, func() {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+				ui.Spinner()
+				caption(tr("working"))
+			})
+		})
 	})
 }
 
-func (a *App) confirmDialogs(c *ui.Context) {
+func (a *App) confirmDialogs() {
 	st := &a.set
-	if st.confirmRebuild {
-		if ui.AlertDialog(c, &st.confirmRebuild, tr("rebuildAsk"), tr("rebuildAskHint"), tr("cancel"), tr("rebuild")) == 1 {
-			a.act(tr("rebuildDone"), a.d.Maint.Rebuild)
-		}
-	}
-	if st.confirmDelete {
-		what, name, _ := strings.Cut(st.deleteWhat, ":")
-		if ui.AlertDialog(c, &st.confirmDelete, trf("deleteAsk", name), tr("deleteAskHint"), tr("cancel"), tr("delete")) == 1 {
+	ui.AlertDialog(st.confirmRebuild, tr("rebuildAsk"), tr("rebuildAskHint"),
+		ui.AlertButton{Label: tr("cancel")},
+		ui.AlertButton{Label: tr("rebuild"), Destructive: true, OnClick: func() {
+			if a.d.Maint != nil {
+				a.act(tr("rebuildDone"), a.d.Maint.Rebuild)
+			}
+		}},
+	)
+	ui.AlertDialog(st.confirmDelete, func() string {
+		_, name, _ := strings.Cut(st.deleteWhat.Get(), ":")
+		return trf("deleteAsk", name)
+	}, tr("deleteAskHint"),
+		ui.AlertButton{Label: tr("cancel")},
+		ui.AlertButton{Label: tr("delete"), Destructive: true, OnClick: func() {
+			what, name, _ := strings.Cut(st.deleteWhat.Peek(), ":")
 			switch what {
 			case "alias":
-				list := slices.DeleteFunc(slices.Clone(st.aliases), func(x query.ModelAlias) bool { return x.From == name })
+				list := slices.DeleteFunc(slices.Clone(st.data.Peek().aliases), func(x query.ModelAlias) bool { return x.From == name })
 				a.act(trf("deleted", name), func(ctx context.Context) error { return a.d.Prices.SetAliases(ctx, list) })
 			case "price":
-				list := slices.DeleteFunc(slices.Clone(st.custom), func(x CustomPrice) bool { return x.Model == name })
+				list := slices.DeleteFunc(slices.Clone(st.data.Peek().custom), func(x CustomPrice) bool { return x.Model == name })
 				a.act(trf("deleted", name), func(ctx context.Context) error { return a.d.Prices.SetCustomPrices(ctx, list) })
 			}
-		}
-	}
+		}},
+	)
 }
 
 // catalogVersion names the price list: the bundled one or its date.

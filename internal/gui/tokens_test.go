@@ -20,7 +20,7 @@ func TestTokenCardRanges(t *testing.T) {
 			t.Fatalf("token card has no %q tab", label)
 		}
 	}
-	if h.app.tokAll.ready {
+	if h.app.tokAll.Peek().ready {
 		t.Fatal("all-time series read before its tab was chosen")
 	}
 	if err := tt.Click(tr("rangeAll")); err != nil {
@@ -29,11 +29,12 @@ func TestTokenCardRanges(t *testing.T) {
 	tt.Frame()
 	h.drain(t)
 	tt.Frame()
-	if h.app.tokRange != len(rangeDays)-1 {
-		t.Fatalf("chose %q, tokRange is %d", tr("rangeAll"), h.app.tokRange)
+	if h.app.tokRange.Peek() != len(rangeDays)-1 {
+		t.Fatalf("chose %q, tokRange is %d", tr("rangeAll"), h.app.tokRange.Peek())
 	}
-	if !h.app.tokAll.ready || len(h.app.tokAll.days) <= 90 {
-		t.Fatalf("all-time series not read: ready=%v days=%d", h.app.tokAll.ready, len(h.app.tokAll.days))
+	ta := h.app.tokAll.Peek()
+	if !ta.ready || len(ta.days) <= 90 {
+		t.Fatalf("all-time series not read: ready=%v days=%d", ta.ready, len(ta.days))
 	}
 	if !tt.HasText(tr("tokAllSum")) {
 		t.Fatalf("all-time sum is not labelled %q", tr("tokAllSum"))
@@ -41,18 +42,18 @@ func TestTokenCardRanges(t *testing.T) {
 	// The bars are folded once with the read: no history read next frame, and
 	// no frame folds it into the card's range buffer.
 	var sum int64
-	for _, d := range h.app.tokAll.days {
+	for _, d := range ta.days {
 		sum += d.tokens.Total()
 	}
-	if got := h.app.tokAll.series.sum; got != sum {
+	if got := ta.series.sum; got != sum {
 		t.Fatalf("folded sum %d, want %d", got, sum)
 	}
-	if len(h.app.tokAll.series.bars) == 0 {
+	if len(ta.series.bars) == 0 {
 		t.Fatal("all-time series has no bars")
 	}
 	// The card draws the bars folded with the read: given no days of its own,
 	// all time still has its sum and bars.
-	if got := h.app.tokSeries(nil); got.sum != sum || len(got.bars) != len(h.app.tokAll.series.bars) {
+	if got := h.app.tokSeries(nil); got.sum != sum || len(got.bars) != len(ta.series.bars) {
 		t.Fatalf("all time redrew %d bars, sum %d", len(got.bars), got.sum)
 	}
 	if err := tt.Click(tr("range7")); err != nil {
@@ -61,8 +62,8 @@ func TestTokenCardRanges(t *testing.T) {
 	tt.Frame()
 	h.drain(t)
 	tt.Frame()
-	if h.app.tokRange != 0 {
-		t.Fatalf("chose %q, tokRange is %d", tr("range7"), h.app.tokRange)
+	if h.app.tokRange.Peek() != 0 {
+		t.Fatalf("chose %q, tokRange is %d", tr("range7"), h.app.tokRange.Peek())
 	}
 	if !tt.HasText(trf("tokRangeSum", 7)) {
 		t.Fatalf("7-day sum is not labelled %q", trf("tokRangeSum", 7))
@@ -71,10 +72,12 @@ func TestTokenCardRanges(t *testing.T) {
 	if len(h.app.tokScratch) != 7 {
 		t.Fatalf("7-day range folded %d bars", len(h.app.tokScratch))
 	}
-	days := h.app.ov.days[len(h.app.ov.days)-7:]
+	ovDays := h.app.ov.Peek().days
+	days := ovDays[len(ovDays)-7:]
 	if got := h.app.tokSeries(days); len(got.bars) != 7 || &got.bars[0] != &h.app.tokScratch[0] {
 		t.Fatalf("a range folded %d bars into a fresh slice", len(got.bars))
 	}
+	assertCleanGraph(t, tt)
 }
 
 // TestTokenBars checks that a long series folds into fewer, wider bars
@@ -169,17 +172,19 @@ func TestTokenAllFollowsData(t *testing.T) {
 	tt.Frame()
 	h.drain(t)
 	tt.Frame()
-	if !h.app.tokAll.ready {
+	if !h.app.tokAll.Peek().ready {
 		t.Fatal("all-time series not read")
 	}
 
 	// err marks whether a read landed, since a good read clears it.
 	h.app.goTo("ranking")
 	h.drain(t)
-	h.app.tokAll.err = "stale"
+	cur := h.app.tokAll.Peek()
+	cur.err = "stale"
+	h.app.tokAll.Set(cur)
 	h.app.dataChanged()
 	h.drain(t)
-	if h.app.tokAll.err != "stale" {
+	if h.app.tokAll.Peek().err != "stale" {
 		t.Fatal("all-time series was read while its card was off screen")
 	}
 
@@ -187,7 +192,8 @@ func TestTokenAllFollowsData(t *testing.T) {
 	h.drain(t)
 	h.app.dataChanged()
 	h.drain(t)
-	if h.app.tokAll.err != "" {
+	if h.app.tokAll.Peek().err != "" {
 		t.Fatal("all-time series did not follow new data")
 	}
+	assertCleanGraph(t, tt)
 }

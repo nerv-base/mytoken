@@ -4,6 +4,8 @@ import (
 	"context"
 	"strconv"
 	"time"
+
+	"github.com/egoist/mygo/ui"
 )
 
 // More preference keys (see data.go for the first ones).
@@ -63,11 +65,19 @@ func systemZone() string {
 	return name
 }
 
+// displayCurrency holds the active symbol and USD→currency multiplier.
+type displayCurrency struct {
+	sym  string
+	rate float64
+}
+
 // The display currency: prices are always computed in US dollars, then
-// multiplied by curRate and shown with curSym.
+// multiplied by curRate and shown with curSym. curSig notifies reactive
+// views without remounting the settings form while typing a rate.
 var (
 	curSym  = "$"
 	curRate = 1.0
+	curSig  = ui.NewSignal(displayCurrency{sym: "$", rate: 1})
 )
 
 var currencyCodes = []string{"USD", "CNY", "EUR", "JPY", "GBP", "HKD"}
@@ -79,7 +89,7 @@ var defaultFX = map[string]float64{"USD": 1, "CNY": 7.1, "EUR": 0.92, "JPY": 150
 
 func currencyLabel(k string) string { return k + " " + currencySyms[k] }
 
-// applyCurrency reads the currency preferences into curSym and curRate.
+// applyCurrency reads the currency preferences into curSym, curRate and curSig.
 func (a *App) applyCurrency() {
 	code := a.pref(PrefCurrency)
 	if _, ok := currencySyms[code]; !ok {
@@ -90,6 +100,7 @@ func (a *App) applyCurrency() {
 		rate = v
 	}
 	curSym, curRate = currencySyms[code], rate
-	a.set.fxRate = rate
+	curSig.Set(displayCurrency{sym: curSym, rate: curRate})
+	a.set.fxRate.Set(rate)
 	a.updateTray()
 }

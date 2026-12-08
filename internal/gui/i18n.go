@@ -4,10 +4,16 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/egoist/mygo/ui"
 )
 
-// lang is the interface language: "zh" or "en".
-var lang = "en"
+// lang is the interface language: "zh" or "en". langSig mirrors it so
+// retained views remount when the user picks another language in Settings.
+var (
+	lang    = "en"
+	langSig = ui.NewSignal("en")
+)
 
 // setLang sets the language; "" follows the system (MYTOKEN_LANG, then
 // LANG and the like).
@@ -15,9 +21,10 @@ func setLang(l string) {
 	switch l {
 	case "zh", "en":
 		lang = l
-		return
+	default:
+		lang = systemLang()
 	}
-	lang = systemLang()
+	langSig.Set(lang)
 }
 
 // SetLang sets the interface language ("zh", "en", "" = system).
@@ -301,6 +308,7 @@ var strs = map[string][2]string{
 	"website":           {"Website", "官网"},
 	"installedDir":      {"Installed? Choose folder", "已安装？选择目录"},
 	"copy":              {"Copy", "复制"},
+	"copiedShort":       {"Copied", "已复制"},
 	"copied":            {"Copied to the clipboard", "已复制到剪贴板"},
 	"timezone":          {"Time zone", "时区"},
 	"timezoneHint":      {"Days and months are counted in it. System: %s", "按这个时区划分每天和每月。系统：%s"},

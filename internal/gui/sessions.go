@@ -1,134 +1,171 @@
 package gui
 
 import (
-	"fmt"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/chart"
 	"github.com/nerv-base/mytoken/internal/model"
 	"github.com/nerv-base/mytoken/internal/query"
 )
 
-const sessionListWidth = 380
+const sessionListWidth = 384
+
+var (
+	// listRowStyle gives list rows rounded corners and a subtle hover wash;
+	// combined with List.SelectionColor(colSelected), selected rows keep full
+	// text contrast in both light and dark modes.
+	listRowStyle = s.Of(
+		s.Radius(10),
+		s.Hover(s.Background(colHover)),
+		ui.Animate(&ui.Transition{Animation: quick, Colors: true}),
+	)
+)
 
 // sessionsPage is a searchable list of sessions beside the chosen one.
-func (a *App) sessionsPage(c *ui.Context, pal palette) {
-	ui.Row(c).Grow(1).Basis(0).FillWidth().MinHeight(0).Children(func() {
-		ui.Column(c).Width(sessionListWidth).FillHeight().Shrink(0).Padding(0, 14, 14, 20).Gap(10).Children(func() {
-			pageHeader(c, pal, tr("sessions"), nil)
-			if rangePicker(c, &a.rangeSel) {
-				a.rangeChanged()
+func (a *App) sessionsPage() {
+	// Keep filtered rows in sync with search query and tool picker.
+	ui.Watch(func() [2]string {
+		return [2]string{a.ssQuery.Get(), a.ssTool.Get()}
+	}, func(_, prev [2]string) {
+		if prev == ([2]string{}) && a.ssQuery.Peek() == "" && a.ssTool.Peek() == "" {
+			return
+		}
+		a.filterSessions()
+		a.ssSel.Set("")
+	})
+
+	// Open session detail whenever selection changes (click or keyboard arrows).
+	ui.Watch(a.ssSel.Get, func(key, _ string) {
+		if key == "" {
+			return
+		}
+		sr := a.ss.Peek()
+		for _, idx := range sr.shown {
+			r := sr.rows[idx]
+			if sessionKey(r.Harness, r.SessionID) == key {
+				a.openSession(r)
+				return
 			}
-			if ui.SearchField(c, &a.ssQuery).Placeholder(tr("searchSessions")).FillWidth().Changed() {
-				a.filterSessions()
-				a.ssSel = -1
-			}
-			a.sessionFilters(c)
-			a.sessionList(c, pal)
+		}
+	})
+
+	ui.Row().Style(s.Grow(1), s.Basis(0), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+		ui.Column().Style(s.Width(sessionListWidth), s.Height(s.Fill), s.NoShrink(true), s.Padding(0, 14, 14, 20), s.Gap(10)).Children(func() {
+			pageHeader(tr("sessions"), nil)
+			rangePicker("ss-range", a.rangeSel, true, a.rangeChanged)
+			ui.SearchField(a.ssQuery).Placeholder(tr("searchSessions")).Label(tr("searchSessions")).Style(s.Width(s.Fill))
+			a.sessionFilters()
+			a.sessionList()
 		})
-		ui.Box(c).Width(1).FillHeight().Background(pal.line).Shrink(0)
-		ui.Column(c).Grow(1).Basis(0).FillHeight().MinWidth(0).Children(func() {
-			a.sessionPane(c, pal)
+		ui.Box().Style(s.Width(1), s.Height(s.Fill), s.Background(colLine), s.NoShrink(true))
+		ui.Column().Style(s.Grow(1), s.Basis(0), s.Height(s.Fill), s.MinWidth(0)).Children(func() {
+			a.sessionPane()
 		})
 	})
 }
 
 // sessionFilters is the order switch and the tool picker under the search.
-func (a *App) sessionFilters(c *ui.Context) {
-	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-		if ui.Segmented(c, &a.ssSort, tr("sortRecent"), tr("sortCost")).Changed() {
-			a.ssSel = -1
+func (a *App) sessionFilters() {
+	ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+		pills("ss-sort", a.ssSort, false, func(int) {
+			a.ssSel.Set("")
 			a.loadSessions()
-		}
-		ui.Spacer(c)
-		keys := []string{""}
-		for _, h := range a.ss.tools {
-			keys = append(keys, string(h))
-		}
+		}, tr("sortRecent"), tr("sortCost"))
+		ui.Spacer()
+		toolKeys := ui.NewMemoFunc(func() []string {
+			keys := []string{""}
+			for _, h := range a.ss.Get().tools {
+				keys = append(keys, string(h))
+			}
+			return keys
+		}, nil)
 		name := func(k string) string {
 			if k == "" {
 				return tr("allTools")
 			}
 			return model.Harness(k).DisplayName()
 		}
-		if k, ok := choice(c, "", keys, name, a.ssTool); ok {
-			a.ssTool = k
-			a.filterSessions()
-			a.ssSel = -1
-		}
+		choiceSelectDyn("", toolKeys, name, a.ssTool, 156, nil)
 	})
 }
 
 // rangeChanged reloads what the shared range governs.
 func (a *App) rangeChanged() {
-	a.ssSel = -1
-	a.pjSel = ""
+	a.ssSel.Set("")
+	a.pjSel.Set("")
 	a.reloadPage()
 }
 
-func (a *App) sessionList(c *ui.Context, pal palette) {
-	s := &a.ss
-	if s.err != "" {
-		errorLine(c, pal, s.err)
-	}
-	if !s.ready {
-		emptyState(c, pal, tr("loading"), "")
-		return
-	}
-	caption(c, pal, a.sessionCount()).FontSize(11)
-	if len(s.shown) == 0 {
-		emptyState(c, pal, tr("noSessions"), "")
-		return
-	}
-	now := a.now()
-	a.ssList.Selected = &a.ssSel
-	a.ssList.Key = func(i int) any {
-		r := s.rows[s.shown[i]]
-		return sessionKey(r.Harness, r.SessionID)
-	}
-	a.ssList.Label = func(i int) string { return sessionTitle(s.rows[s.shown[i]]) }
-	l := ui.List(c, &a.ssList, len(s.shown), func(i int) {
-		r := s.rows[s.shown[i]]
-		ui.Row(c).Gap(10).Padding(9, 10).AlignItems(ui.Center).Children(func() {
-			toolBadge(c, r.Harness, 26)
-			ui.Column(c).Gap(3).Grow(1).Basis(0).MinWidth(0).Children(func() {
-				ui.Text(c, sessionTitle(r)).FontSize(13).FontWeight(560).TextColor(pal.ink).SingleLine().Ellipsis("…")
-				live := isLive(now, r)
-				sub := fmtAgo(now, r.UpdatedAt)
-				if live {
-					sub = tr("running")
-				}
-				if p := projectName(r.Project); p != "" {
-					sub = p + " · " + sub
-				}
-				ui.Row(c).Gap(5).AlignItems(ui.Center).MinWidth(0).Children(func() {
-					if live {
-						liveDot(c, pal)
-					}
-					caption(c, pal, sub).FontSize(11).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+func (a *App) sessionList() {
+	errorBanner(func() string { return a.ss.Get().err })
+	ui.Show(func() bool { return a.ss.Get().ready }, func() {
+		caption(func() string { return a.sessionCount() }).Style(s.FontSize(11))
+		shownRows := ui.NewMemoFunc(func() []query.SessionRow {
+			sr := a.ss.Get()
+			out := make([]query.SessionRow, len(sr.shown))
+			for i, idx := range sr.shown {
+				out[i] = sr.rows[idx]
+			}
+			return out
+		}, nil)
+		ui.Show(func() bool { return len(shownRows.Get()) > 0 }, func() {
+			ui.List(shownRows, func(r query.SessionRow) string {
+				return sessionKey(r.Harness, r.SessionID)
+			}, func(r query.SessionRow, _ ui.ListRow) {
+				now := a.now()
+				ui.Row().Style(s.Gap(10), s.Padding(9, 10), s.Align(s.Center)).Children(func() {
+					toolBadge(r.Harness, 26)
+					ui.Column().Style(s.Gap(3), s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+						ui.Text(sessionTitle(r)).Style(s.FontSize(13), s.FontWeight(s.Weight(560)), s.TextColor(colInk), s.SingleLine(true), s.Ellipsis("…"))
+						live := isLive(now, r)
+						sub := fmtAgo(now, r.UpdatedAt)
+						if live {
+							sub = tr("running")
+						}
+						if p := projectName(r.Project); p != "" {
+							sub = p + " · " + sub
+						}
+						ui.Row().Style(s.Gap(5), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+							if live {
+								liveDot()
+							}
+							caption(sub).Style(s.FontSize(11), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
+						})
+					})
+					ui.Column().Style(s.Gap(3), s.Align(s.End), s.NoShrink(true)).Children(func() {
+						ui.Text(func() string {
+							return costTextMoney(curSig.Get(), r.CostUSD, r.Unpriced, r.Requests)
+						}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colInk), tabularStyle, s.NoWrap(true))
+						caption(fmtTokens(shown(r.Tokens))).Style(s.FontSize(11), tabularStyle, s.NoWrap(true))
+					})
 				})
-			})
-			ui.Column(c).Gap(3).AlignItems(ui.End).Shrink(0).Children(func() {
-				ui.Text(c, costText(r.CostUSD, r.Unpriced, r.Requests)).FontSize(13).FontWeight(600).TextColor(pal.ink).FontFeatures("tnum").NoWrap()
-				caption(c, pal, fmtTokens(shown(r.Tokens))).FontSize(11).FontFeatures("tnum").NoWrap()
-			})
+			}).
+				Select(a.ssSel).
+				SelectionColor(colSelected).
+				SelectionTextColor(colInk).
+				RowStyle(listRowStyle).
+				RowLabel(sessionTitle).
+				Label(tr("sessions")).
+				Style(s.Grow(1), s.Basis(0), s.Width(s.Fill))
+		}, func() {
+			emptyState(tr("noSessions"), "")
 		})
-	}).Grow(1).Basis(0).FillWidth().Label(tr("sessions"))
-	if l.Changed() && a.ssSel >= 0 && a.ssSel < len(s.shown) {
-		a.openSession(s.rows[s.shown[a.ssSel]])
-	}
+	}, func() {
+		emptyState(tr("loading"), "")
+	})
 }
 
 func (a *App) sessionCount() string {
-	s := &a.ss
-	if len(s.shown) != len(s.rows) {
-		return trf("sessionsMatch", len(s.shown), len(s.rows))
+	sr := a.ss.Get()
+	if len(sr.shown) != len(sr.rows) {
+		return trf("sessionsMatch", len(sr.shown), len(sr.rows))
 	}
-	if s.total > len(s.rows) {
-		return trf("sessionsNewest", len(s.rows), s.total)
+	if sr.total > len(sr.rows) {
+		return trf("sessionsNewest", len(sr.rows), sr.total)
 	}
-	return trn("sessionsCount", s.total)
+	return trn("sessionsCount", sr.total)
 }
 
 // sessionTitle is a session's title, or its tool and id without one.
@@ -159,94 +196,99 @@ func projectName(p string) string {
 
 // costText is a cost, saying when none of it could be priced.
 func costText(cost float64, unpriced, requests int64) string {
+	return costTextMoney(displayCurrency{sym: curSym, rate: curRate}, cost, unpriced, requests)
+}
+
+func costTextMoney(c displayCurrency, cost float64, unpriced, requests int64) string {
 	if requests > 0 && unpriced == requests {
 		return tr("unpriced")
 	}
-	return fmtUSD(cost)
+	return fmtMoney(c, cost)
 }
 
-func (a *App) sessionPane(c *ui.Context, pal palette) {
-	d := &a.sd
-	if d.key == "" {
-		emptyState(c, pal, tr("pickSession"), tr("pickSessionHint"))
-		return
-	}
-	r := d.row
-	ui.Scroll(c.Key("sd-" + d.key)).Grow(1).Basis(0).FillWidth().Children(func() {
-		ui.Column(c).Padding(0, 28, 28, 24).Gap(16).MaxWidth(1240).FillWidth().AlignSelf(ui.Center).Children(func() {
-			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-				toolBadge(c, r.Harness, 34)
-				ui.Column(c).Gap(3).Grow(1).Basis(0).MinWidth(0).Children(func() {
-					ui.Text(c, sessionTitle(r)).Font(display).FontSize(19).FontWeight(700).TextColor(pal.ink).SingleLine().Ellipsis("…")
-					meta := r.Harness.DisplayName()
-					if r.Project != "" {
-						meta += " · " + r.Project
-					}
-					caption(c, pal, meta).SingleLine().Ellipsis("…")
-				})
-				if isLive(a.now(), r) {
-					livePill(c, pal, trf("runningAgo", fmtAgo(a.now(), r.UpdatedAt)))
-				}
-			})
-			errorLine(c, pal, d.err)
-			ui.Row(c).Gap(12).Children(func() {
-				kpi(c, pal, tr("apiEquivalent"), costText(r.CostUSD, r.Unpriced, r.Requests))
-				kpi(c, pal, tr("tokens"), fmtTokens(shown(r.Tokens)))
-				kpi(c, pal, tr("requests"), fmtInt(r.Requests))
-				kpi(c, pal, tr("hitRate"), fmtPct(r.Tokens.HitRate()))
-				kpi(c, pal, tr("duration"), fmtDuration(d.span))
-			})
-			end := fmtDateTime(r.UpdatedAt)
-			if isLive(a.now(), r) {
-				end = tr("now")
-			}
-			caption(c, pal, fmtDateTime(r.StartedAt)+" → "+end).FontSize(11)
-			if !d.ready {
-				emptyState(c, pal, tr("loading"), "")
-				return
-			}
-			if len(d.events) > 1 {
-				a.sessionChart(c, pal)
-			}
-			if len(r.Breakdown) > 0 {
-				a.rcard(c, pal, "sessions1", 0, false).Children(func() {
-					cardTitle(c, pal, tr("byModel"), nil)
-					for i, b := range r.Breakdown {
-						label := b.Model
-						if b.Provider != "" {
-							label += "  ·  " + b.Provider
+func (a *App) sessionPane() {
+	ui.Dynamic(func() {
+		d := a.sd.Get()
+		if d.key == "" {
+			emptyState(tr("pickSession"), tr("pickSessionHint"))
+			return
+		}
+		r := d.row
+		now := a.now()
+		c := curSig.Get()
+		ui.ScrollView().Style(s.Grow(1), s.Basis(0), s.Width(s.Fill)).Children(func() {
+			ui.Column().Style(s.Padding(0, 28, 28, 24), s.Gap(16), s.MaxWidth(1240), s.Width(s.Fill), s.AlignSelf(s.Center)).Children(func() {
+				ui.Row().Style(s.Gap(12), s.Align(s.Center)).Children(func() {
+					toolBadge(r.Harness, 34)
+					ui.Column().Style(s.Gap(3), s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+						ui.Text(sessionTitle(r)).Style(s.Font(display), s.FontSize(19), s.FontWeight(s.Bold), s.TextColor(colInk), s.SingleLine(true), s.Ellipsis("…"))
+						meta := r.Harness.DisplayName()
+						if r.Project != "" {
+							meta += " · " + r.Project
 						}
-						shareRow(c.Key(i), pal, nil, label, costText(b.CostUSD, b.Unpriced, b.Requests), fmtTokens(shown(b.Tokens)), frac(b.CostUSD, r.CostUSD), seriesAt(i))
+						caption(meta).Style(s.SingleLine(true), s.Ellipsis("…"))
+					})
+					if isLive(now, r) {
+						livePill(trf("runningAgo", fmtAgo(now, r.UpdatedAt)))
 					}
 				})
-			}
-			if len(d.children) > 0 {
-				a.rcard(c, pal, "sessions2", 1, false).Children(func() {
-					cardTitle(c, pal, trf("subagentsN", len(d.children)), nil)
-					for i, k := range d.children {
-						ui.Row(c.Key(i)).Gap(10).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, sessionTitle(k)).FontSize(13).TextColor(pal.ink).SingleLine().Ellipsis("…").Grow(1).Basis(0).MinWidth(0)
-							caption(c, pal, fmtTokens(shown(k.Tokens)))
-							ui.Text(c, costText(k.CostUSD, k.Unpriced, k.Requests)).FontSize(13).FontWeight(600).TextColor(pal.ink).FontFeatures("tnum")
-						})
-					}
+				errorLine(d.err)
+				ui.Row().Style(s.Gap(12)).Children(func() {
+					kpi(tr("apiEquivalent"), func() string { return costTextMoney(curSig.Get(), r.CostUSD, r.Unpriced, r.Requests) })
+					kpi(tr("tokens"), fmtTokens(shown(r.Tokens)))
+					kpi(tr("requests"), fmtInt(r.Requests))
+					kpi(tr("hitRate"), fmtPct(r.Tokens.HitRate()))
+					kpi(tr("duration"), fmtDuration(d.span))
 				})
-			}
-			a.requestTable(c, pal)
+				end := fmtDateTime(r.UpdatedAt)
+				if isLive(now, r) {
+					end = tr("now")
+				}
+				caption(fmtDateTime(r.StartedAt) + " → " + end).Style(s.FontSize(11))
+				if !d.ready {
+					emptyState(tr("loading"), "")
+					return
+				}
+				if len(d.events) > 1 {
+					a.sessionChart(d, c)
+				}
+				if len(r.Breakdown) > 0 {
+					el, _ := rcard(0, false)
+					el.Children(func() {
+						cardTitle(tr("byModel"), nil)
+						for i, b := range r.Breakdown {
+							label := b.Model
+							if b.Provider != "" {
+								label += "  ·  " + b.Provider
+							}
+							shareRow(nil, label, costTextMoney(c, b.CostUSD, b.Unpriced, b.Requests), fmtTokens(shown(b.Tokens)), frac(b.CostUSD, r.CostUSD), seriesAt(i))
+						}
+					})
+				}
+				if len(d.children) > 0 {
+					el, _ := rcard(1, false)
+					el.Children(func() {
+						cardTitle(trf("subagentsN", len(d.children)), nil)
+						for _, k := range d.children {
+							kid := k
+							ui.Row().Style(s.Gap(10), s.Align(s.Center), s.Padding(4, 6), s.Radius(8), s.Hover(s.Background(colHover))).Children(func() {
+								ui.Text(sessionTitle(kid)).Style(s.FontSize(13), s.TextColor(colInk), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.Basis(0), s.MinWidth(0))
+								caption(fmtTokens(shown(kid.Tokens))).Style(tabularStyle)
+								ui.Text(func() string {
+									return costTextMoney(curSig.Get(), kid.CostUSD, kid.Unpriced, kid.Requests)
+								}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colInk), tabularStyle)
+							})
+						}
+					})
+				}
+				a.requestTable(d)
+			})
 		})
 	})
 }
 
-func kpi(c *ui.Context, pal palette, label, value string) {
-	ui.Column(c).Gap(4).Padding(12, 14).Radius(12).Background(pal.card).Border(1, pal.line).Grow(1).Basis(0).MinWidth(0).Children(func() {
-		caption(c, pal, label).FontSize(11).NoWrap()
-		ui.Text(c, value).FontSize(18).FontWeight(700).TextColor(pal.ink).FontFeatures("tnum").SingleLine().Ellipsis("…")
-	})
-}
-
 // sessionChart is the session's running cost over its requests.
-func (a *App) sessionChart(c *ui.Context, pal palette) {
-	d := &a.sd
+func (a *App) sessionChart(d sessionDetail, cur displayCurrency) {
 	n := len(d.events)
 	xs := make([]float64, n)
 	t0 := d.events[0].Timestamp
@@ -260,21 +302,21 @@ func (a *App) sessionChart(c *ui.Context, pal palette) {
 	span := max(xs[n-1], 1)
 	x := chart.NewLinear(0, span)
 	y := chart.NewLinear(0, hi).Nice(4)
-	y.Format = fmtUSDShort
+	y.Format = func(v float64) string { return fmtMoneyShort(cur, v) }
 	yt := y.Ticks(4)
 	var xt []chart.Tick
 	for _, f := range []float64{0, 0.5, 1} {
 		xt = append(xt, chart.Tick{At: x.At(span * f), Label: d.events[0].Timestamp.Add(time.Duration(span*f) * time.Second).Format("15:04")})
 	}
-	accent, line := pal.accent, pal.line
-	a.rcard(c, pal, "sessions3", 2, false).Children(func() {
-		cardTitle(c, pal, tr("costOverTime"), nil)
-		chart.Plot(c, chart.Axes{Left: yt, Bottom: xt, Label: func(_ chart.Side, t chart.Tick) {
-			ui.Text(c, t.Label).NoWrap().FontSize(11).TextColor(pal.muted).FontFeatures("tnum")
+	el, _ := rcard(2, false)
+	el.Children(func() {
+		cardTitle(tr("costOverTime"), nil)
+		chart.Plot(chart.Axes{Left: yt, Bottom: xt, Gap: 8, Label: func(_ chart.Side, t chart.Tick) {
+			ui.Text(t.Label).Style(s.NoWrap(true), s.FontSize(11), s.TextColor(colMuted), tabularStyle)
 		}}, func(area ui.Element) {
 			area.Draw(func(p *ui.Painter, r ui.Rect) {
 				for _, t := range yt {
-					p.Line(r.X, chart.Y(r, t.At), r.X+r.W, chart.Y(r, t.At), 1, line)
+					p.Line(r.X, chart.Y(r, t.At), r.X+r.W, chart.Y(r, t.At), 1, colLine)
 				}
 				// A step line: the cost rises at each request.
 				path := &ui.Path{}
@@ -293,59 +335,68 @@ func (a *App) sessionChart(c *ui.Context, pal palette) {
 				}
 				fill.LineTo(px(n-1), py(0))
 				fill.Close()
-				p.FillPathGradient(fill, ui.LinearGradient{From: accent.Alpha(0.22), To: accent.Alpha(0.02), Angle: 180})
-				p.StrokePath(path, 2, accent)
+				p.FillPathGradient(fill, ui.LinearGradient{From: colAccent.Alpha(0.22), To: colAccent.Alpha(0.02), Angle: 180})
+				p.StrokePath(path, 2, colAccent)
 			})
-		}).Label(tr("costOverTime")).Height(160).GapX(8).GapY(6)
+		}).Label(tr("costOverTime")).Style(s.Height(164))
 	})
 }
 
+type requestItem struct {
+	idx int
+	ev  query.AttributedEvent
+}
+
 // requestTable lists the session's requests, newest first.
-func (a *App) requestTable(c *ui.Context, pal palette) {
-	d := &a.sd
+func (a *App) requestTable(d sessionDetail) {
 	n := len(d.events)
 	if n == 0 {
 		return
 	}
-	a.rcard(c, pal, "sessions4", 3, false).Gap(8).Children(func() {
-		cardTitle(c, pal, trn("requestsN", n), nil)
-		head := func() {
-			ui.Row(c).Gap(10).Padding(0, 4).Children(func() {
-				col := func(s string, w float32) {
-					caption(c, pal, s).FontSize(11).Width(w).TextAlign(ui.End).NoWrap()
+	items := make([]requestItem, n)
+	for i := range n {
+		items[i] = requestItem{idx: i, ev: d.events[n-1-i]}
+	}
+	el, _ := rcard(3, false)
+	el.Style(s.Gap(8)).Children(func() {
+		cardTitle(trn("requestsN", n), nil)
+		ui.Row().Style(s.Gap(10), s.Padding(0, 8, 6, 8), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colLine)).Children(func() {
+			col := func(label string, w float32) {
+				caption(label).Style(s.FontSize(11), s.Width(w), s.TextAlign(s.End), s.NoWrap(true))
+			}
+			caption(tr("time")).Style(s.FontSize(11), s.Width(64), s.NoWrap(true))
+			caption(tr("model")).Style(s.FontSize(11), s.Grow(1), s.Basis(0), s.NoWrap(true))
+			col(tr("input"), 70)
+			col(tr("output"), 70)
+			col(tr("cacheRead"), 80)
+			col(tr("cost"), 70)
+		})
+		// The table holds at most a screenful; long sessions scroll inside it.
+		ui.List(items, func(it requestItem) int { return it.idx }, func(it requestItem, _ ui.ListRow) {
+			e := it.ev
+			rowSt := s.Of(s.Gap(10), s.Padding(6, 8), s.Radius(7), s.Align(s.Center), s.Hover(s.Background(colHover)))
+			if it.idx%2 == 1 {
+				rowSt = s.Of(rowSt, s.Background(colRowStripe))
+			}
+			ui.Row().Style(rowSt).Children(func() {
+				num := func(text string, w float32) {
+					ui.Text(text).Style(s.FontSize(12), s.TextColor(colInk), tabularStyle, s.Width(w), s.TextAlign(s.End), s.NoWrap(true))
 				}
-				caption(c, pal, tr("time")).FontSize(11).Width(64).NoWrap()
-				caption(c, pal, tr("model")).FontSize(11).Grow(1).Basis(0).NoWrap()
-				col(tr("input"), 70)
-				col(tr("output"), 70)
-				col(tr("cacheRead"), 80)
-				col(tr("cost"), 70)
-			})
-		}
-		head()
-		// The table holds at most a screenful; long sessions scroll in it.
-		ui.List(c, &a.sdEvents, n, func(i int) {
-			e := d.events[n-1-i]
-			ui.Row(c).Gap(10).Padding(5, 4).AlignItems(ui.Center).Children(func() {
-				num := func(s string, w float32) {
-					ui.Text(c, s).FontSize(12).TextColor(pal.ink).FontFeatures("tnum").Width(w).TextAlign(ui.End).NoWrap()
-				}
-				caption(c, pal, e.Timestamp.Format("15:04:05")).FontFeatures("tnum").Width(64).NoWrap()
-				ui.Text(c, e.Model).FontSize(12).TextColor(pal.ink).Grow(1).Basis(0).MinWidth(0).SingleLine().Ellipsis("…")
+				caption(e.Timestamp.Format("15:04:05")).Style(tabularStyle, s.Width(64), s.NoWrap(true))
+				ui.Text(e.Model).Style(s.FontSize(12), s.TextColor(colInk), s.Grow(1), s.Basis(0), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"))
 				num(fmtTokens(e.Tokens.Input), 70)
 				num(fmtTokens(e.Tokens.Output+e.Tokens.Reasoning), 70)
 				num(fmtTokens(e.Tokens.CacheRead), 80)
-				cost := fmtUSD(e.Cost)
-				if !e.Priced {
-					cost = "—"
-				}
-				num(cost, 70)
+				ui.Text(func() string {
+					if !e.Priced {
+						return "—"
+					}
+					return fmtMoney(curSig.Get(), e.Cost)
+				}).Style(s.FontSize(12), s.TextColor(colInk), tabularStyle, s.Width(70), s.TextAlign(s.End), s.NoWrap(true))
 			})
-		}).Height(float32(min(n, 12))*30 + 4).FillWidth().Label(tr("requests"))
+		}).RowHeight(30).Label(tr("requests")).Style(s.Height(float32(min(n, 12))*30+4), s.Width(s.Fill))
 	})
 }
-
-var _ = fmt.Sprint
 
 // isLive tells whether a session made a request in the last minutes, as
 // the overview's running sessions are picked.
@@ -354,9 +405,12 @@ func isLive(now time.Time, r query.SessionRow) bool {
 }
 
 // livePill is a green pill with a breathing dot: running.
-func livePill(c *ui.Context, pal palette, text string) {
-	ui.Row(c.Key("live-pill")).Gap(6).AlignItems(ui.Center).Padding(4, 10, 4, 8).Radius(12).Background(pal.good.Alpha(0.12)).Shrink(0).Children(func() {
-		liveDot(c, pal)
-		ui.Text(c, text).FontSize(12).FontWeight(600).TextColor(pal.good).NoWrap()
+func livePill(text string) {
+	ui.Row().Style(
+		s.Gap(6), s.Align(s.Center), s.Padding(4, 10, 4, 8), s.Radius(12),
+		s.Background(colGood.Alpha(0.12)), s.BorderWidth(1), s.BorderColor(colGood.Alpha(0.20)), s.NoShrink(true),
+	).Children(func() {
+		liveDot()
+		ui.Text(text).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(colGood), s.NoWrap(true))
 	})
 }
