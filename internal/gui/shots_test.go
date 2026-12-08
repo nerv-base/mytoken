@@ -110,6 +110,21 @@ func settle(t testing.TB, h *harness, tt *ui.Tester) {
 	tt.Frame()
 }
 
+// assertCleanGraph fails if MyGo 1.0's reactive diagnostics recorded any
+// untracked reads, static effects, or owned writes.
+func assertCleanGraph(t testing.TB, tt *ui.Tester) {
+	t.Helper()
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("static effects: %v", se)
+	}
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("owned writes: %v", ow)
+	}
+}
+
 func TestScreenshots(t *testing.T) {
 	dir := shotDir(t)
 	for _, dark := range []bool{false, true} {
@@ -124,47 +139,62 @@ func TestScreenshots(t *testing.T) {
 		for _, page := range []string{"overview", "sessions", "ranking", "projects", "settings"} {
 			h.app.goTo(page)
 			settle(t, h, tt)
-			if page == "sessions" && len(h.app.ss.shown) > 0 {
-				h.app.ssSel = 0
-				h.app.openSession(h.app.ss.rows[h.app.ss.shown[0]])
-				settle(t, h, tt)
+			if page == "sessions" {
+				sr := h.app.ss.Peek()
+				if len(sr.shown) > 0 {
+					r := sr.rows[sr.shown[0]]
+					h.app.ssSel.Set(sessionKey(r.Harness, r.SessionID))
+					h.app.openSession(r)
+					settle(t, h, tt)
+				}
 			}
-			if page == "projects" && len(h.app.pj.rows) > 0 {
-				h.app.pjSel = h.app.pj.rows[0].Key
-				h.app.reloadPage()
-				settle(t, h, tt)
+			if page == "projects" {
+				pj := h.app.pj.Peek()
+				if len(pj.rows) > 0 {
+					h.app.pjSel.Set(pj.rows[0].Key)
+					h.app.reloadPage()
+					settle(t, h, tt)
+				}
 			}
 			save(t, tt, filepath.Join(dir, page+"-"+suffix+".png"))
 		}
 		for _, g := range []string{"sources", "prices", "data"} {
-			h.app.set.group = g
+			h.app.set.group.Set(g)
 			settle(t, h, tt)
 			save(t, tt, filepath.Join(dir, "settings-"+g+"-"+suffix+".png"))
 			if g == "sources" {
 				// The database-key field an encrypted tool needs.
-				h.app.set.keyTool, h.app.set.keyValue = model.Trae, ""
+				h.app.set.keyTool.Set(model.Trae)
+				h.app.set.keyValue.Set("")
 				settle(t, h, tt)
 				save(t, tt, filepath.Join(dir, "settings-key-"+suffix+".png"))
-				h.app.set.keyTool, h.app.set.keyValue = "", ""
+				h.app.set.keyTool.Set("")
+				h.app.set.keyValue.Set("")
 			}
 		}
 		for _, page := range []string{"overview", "ranking"} {
 			h.app.goTo(page)
-			tt.SetSize(1280, 1640)
+			hgt := float32(1640)
+			if page == "overview" {
+				hgt = 2160
+			}
+			tt.Resize(1280, hgt)
 			settle(t, h, tt)
 			save(t, tt, filepath.Join(dir, page+"-full-"+suffix+".png"))
 			if page == "overview" {
-				h.app.spendTab = 1
+				h.app.spendTab.Set(1)
 				settle(t, h, tt)
 				save(t, tt, filepath.Join(dir, "overview-clock-"+suffix+".png"))
-				h.app.spendTab = 0
+				h.app.spendTab.Set(0)
 			}
 		}
-		tt.SetSize(1280, 860)
+		tt.Resize(1280, 860)
+		assertCleanGraph(t, tt)
 		pt := ui.NewTester(h.app.PanelView, TrayWidth, TrayHeight)
 		pt.SetDark(dark)
 		pt.SetScale(2)
 		settle(t, h, pt)
+		assertCleanGraph(t, pt)
 		save(t, pt, filepath.Join(dir, "tray-"+suffix+".png"))
 		t.Logf("tray title %q", h.app.TrayTitle())
 	}
@@ -178,9 +208,14 @@ func BenchmarkFrame(b *testing.B) {
 			tt := ui.NewTester(h.app.MainView, 1280, 860)
 			h.app.goTo(page)
 			settle(b, h, tt)
-			if page == "sessions" && len(h.app.ss.shown) > 0 {
-				h.app.openSession(h.app.ss.rows[h.app.ss.shown[0]])
-				settle(b, h, tt)
+			if page == "sessions" {
+				sr := h.app.ss.Peek()
+				if len(sr.shown) > 0 {
+					r := sr.rows[sr.shown[0]]
+					h.app.ssSel.Set(sessionKey(r.Harness, r.SessionID))
+					h.app.openSession(r)
+					settle(b, h, tt)
+				}
 			}
 			b.ResetTimer()
 			for range b.N {

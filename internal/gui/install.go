@@ -2,7 +2,9 @@ package gui
 
 import (
 	"context"
+	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/nerv-base/mytoken/internal/model"
@@ -56,66 +58,94 @@ var installHints = map[model.Harness]installHint{
 	model.Qoder:         {"curl -fsSL https://qoder.com/install | bash", "https://qoder.com"},
 }
 
+var copyCmdStyle = s.Of(
+	s.Gap(8), s.Align(s.Center), s.Padding(4, 9), s.Radius(7),
+	s.Cursor(s.CursorPointer), s.MinWidth(0), s.AlignSelf(s.Start),
+	s.Background(colWell), s.BorderWidth(1), s.BorderColor(colLine),
+	s.Hover(s.Background(colWellHover), s.BorderColor(colCardBorderHover)),
+	pressStyle,
+)
+
 // installCard lists the tools not found on this machine, each with how to
 // install it, and a way to point at its folder if it is installed after
 // all where detection does not look.
-func (a *App) installCard(c *ui.Context, pal palette, missing []Source) {
+func (a *App) installCard(missing *ui.Memo[[]Source]) {
+	c := ui.Current()
 	st := &a.set
-	card(c, pal).Gap(6).Children(func() {
-		cardTitle(c, pal, trf("installOthers", len(missing)), nil)
-		caption(c, pal, tr("installOthersHint"))
-		for i, s := range missing {
-			if i > 0 {
-				ui.Divider(c)
-			}
-			h := s.Harness
-			hint := installHints[h]
-			ui.Row(c.Key(string(h))).Gap(12).AlignItems(ui.Center).Padding(6, 0).Children(func() {
-				toolBadge(c, h, 26).Opacity(0.85)
-				ui.Column(c).Gap(5).Grow(1).Basis(0).MinWidth(0).Children(func() {
-					ui.Text(c, h.DisplayName()).FontSize(13.5).FontWeight(600).TextColor(pal.ink)
-					if hint.cmd != "" {
-						a.copyCmd(c, pal, hint.cmd)
+	card().Style(s.Gap(6)).Children(func() {
+		cardTitleDyn(func() string { return trf("installOthers", len(missing.Get())) }, nil)
+		caption(tr("installOthersHint"))
+		ui.Dynamic(func() {
+			list := missing.Get()
+			for i, src := range list {
+				if i > 0 {
+					ui.Divider()
+				}
+				h := src.Harness
+				hint := installHints[h]
+				ui.Row().Style(s.Gap(12), s.Align(s.Center), s.Padding(6, 0)).Children(func() {
+					toolBadge(h, 26).Style(s.Opacity(0.85))
+					ui.Column().Style(s.Gap(5), s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+						ui.Text(h.DisplayName()).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(colInk))
+						if hint.cmd != "" {
+							a.copyCmd(c, hint.cmd)
+						}
+					})
+					if hint.url != "" {
+						url := hint.url
+						ui.Button(tr("website")).OnClick(func() {
+							c.OpenURL(url)
+						})
+					}
+					if a.d.PickFolder != nil {
+						ui.Button(tr("installedDir")).Disabled(st.actRunning).OnClick(func() {
+							if dir, ok := a.d.PickFolder(""); ok {
+								a.act(trf("dirSet", h.DisplayName()), func(ctx context.Context) error {
+									if err := a.d.Sources.SetRoot(ctx, h, dir); err != nil {
+										return err
+									}
+									return a.d.Sources.SetEnabled(ctx, h, true)
+								})
+							}
+						})
 					}
 				})
-				if hint.url != "" {
-					if ui.Button(c, tr("website")).Clicked() {
-						c.OpenURL(hint.url)
-					}
-				}
-				if a.d.PickFolder != nil {
-					if ui.Button(c, tr("installedDir")).Disabled(st.act.running).Clicked() {
-						if dir, ok := a.d.PickFolder(""); ok {
-							a.act(trf("dirSet", h.DisplayName()), func(ctx context.Context) error {
-								if err := a.d.Sources.SetRoot(ctx, h, dir); err != nil {
-									return err
-								}
-								return a.d.Sources.SetEnabled(ctx, h, true)
-							})
-						}
-					}
-				}
-			})
-		}
+			}
+		})
 	})
 }
 
-// copyCmd is a command in a monospaced well; clicking copies it.
-func (a *App) copyCmd(c *ui.Context, pal palette, cmd string) {
-	b := ui.Row(c.Key("cmd")).Gap(8).AlignItems(ui.Center).Padding(4, 8).Radius(7).Cursor(ui.CursorPointer).MinWidth(0).AlignSelf(ui.Start)
-	bg := pal.well
-	if b.Hovered() {
-		bg = pal.well.Mix(pal.ink, 0.06)
-	}
-	b.Background(b.AnimateColor("bg", bg, quick))
-	press(b)
-	b.Children(func() {
-		ui.Text(c, cmd).Font("SF Mono, Menlo, Consolas, monospace").FontSize(11.5).TextColor(pal.ink).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
-		ui.Text(c, tr("copy")).FontSize(11).TextColor(pal.muted).NoWrap()
+// copyCmd is a command in a monospaced well; clicking copies it and flashes an
+// inline "Copied" confirmation right beside the command.
+func (a *App) copyCmd(c *ui.Context, cmd string) {
+	copied := ui.NewSignal(false)
+	var cancel func()
+	ui.OnCleanup(func() {
+		if cancel != nil {
+			cancel()
+		}
 	})
-	if b.Clicked() {
-		c.WriteClipboard(cmd)
-		a.set.notice = tr("copied")
-		a.set.err = ""
-	}
+	ui.Row().Style(
+		copyCmdStyle,
+		s.When(copied, s.BorderColor(colGood.Alpha(0.45)), s.Background(colGood.Alpha(0.08))),
+	).OnClick(func() {
+		c.Clipboard().SetText(cmd)
+		copied.Set(true)
+		a.set.notice.Set(tr("copied"))
+		a.set.err.Set("")
+		if cancel != nil {
+			cancel()
+		}
+		cancel = c.After(1800*time.Millisecond, func() { copied.Set(false) })
+	}).Children(func() {
+		ui.Text(cmd).Style(s.Font(monoFace), s.FontSize(11.5), s.TextColor(colInk), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
+		ui.Show(copied, func() {
+			ui.Row().Style(s.Gap(3), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Icon(icCheck).Style(s.FontSize(11), s.TextColor(colGood))
+				ui.Text(tr("copiedShort")).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(colGood), s.NoWrap(true))
+			})
+		}, func() {
+			ui.Text(tr("copy")).Style(s.FontSize(11), s.TextColor(colMuted), s.NoWrap(true))
+		})
+	})
 }

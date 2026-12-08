@@ -61,7 +61,7 @@ func TestAuthorizeDatabaseKey(t *testing.T) {
 	h := newHarnessWith(t, src)
 	tt := ui.NewTester(h.app.MainView, 1280, 1000)
 	h.app.goTo("settings")
-	h.app.set.group = "sources"
+	h.app.set.group.Set("sources")
 	settle(t, h, tt)
 
 	if !tt.HasText(tr("authHint")) {
@@ -82,6 +82,7 @@ func TestAuthorizeDatabaseKey(t *testing.T) {
 	if !tt.HasText(tr("changeDbKey")) || tt.HasText(tr("authRead")) {
 		t.Fatalf("wrong actions after a key is stored, texts=%v", tt.Texts())
 	}
+	assertCleanGraph(t, tt)
 }
 
 // TestDatabaseKeyEditor drives the fallback field the way a user does: open the
@@ -92,7 +93,7 @@ func TestDatabaseKeyEditor(t *testing.T) {
 	h := newHarnessWith(t, src)
 	tt := ui.NewTester(h.app.MainView, 1280, 1000)
 	h.app.goTo("settings")
-	h.app.set.group = "sources"
+	h.app.set.group.Set("sources")
 	settle(t, h, tt)
 
 	if err := tt.Click(tr("changeDbKey")); err != nil {
@@ -104,7 +105,7 @@ func TestDatabaseKeyEditor(t *testing.T) {
 	}
 
 	const key = "aa11bb22cc33dd44ee55ff6600778899aa11bb22cc33dd44ee55ff6600778899"
-	h.app.set.keyValue = key
+	h.app.set.keyValue.Set(key)
 	settle(t, h, tt)
 	if err := tt.Click(tr("save")); err != nil {
 		t.Fatal(err)
@@ -129,6 +130,7 @@ func TestDatabaseKeyEditor(t *testing.T) {
 	if src.key != "" || src.keyset != 2 {
 		t.Fatalf("clearing got %q after %d calls, want empty", src.key, src.keyset)
 	}
+	assertCleanGraph(t, tt)
 }
 
 // TestAuthorizeFailureOpensEditor checks that a machine where a capture cannot
@@ -139,7 +141,7 @@ func TestAuthorizeFailureOpensEditor(t *testing.T) {
 	h := newHarnessWith(t, src)
 	tt := ui.NewTester(h.app.MainView, 1280, 1000)
 	h.app.goTo("settings")
-	h.app.set.group = "sources"
+	h.app.set.group.Set("sources")
 	settle(t, h, tt)
 
 	if err := tt.Click(tr("authRead")); err != nil {
@@ -147,10 +149,11 @@ func TestAuthorizeFailureOpensEditor(t *testing.T) {
 	}
 	h.drain(t)
 	settle(t, h, tt)
-	if h.app.set.err == "" {
+	if h.app.set.err.Peek() == "" {
 		t.Fatalf("the capture failure was not reported")
 	}
 	if !tt.HasText(tr("dbKeyHint")) {
 		t.Fatalf("the field did not open as a fallback, texts=%v", tt.Texts())
 	}
+	assertCleanGraph(t, tt)
 }

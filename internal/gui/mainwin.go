@@ -2,10 +2,13 @@ package gui
 
 import (
 	_ "embed"
+	"strconv"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/nerv-base/mytoken/internal/model"
+	"github.com/nerv-base/mytoken/internal/query"
 )
 
 // Window geometry the app's main.go uses.
@@ -14,7 +17,7 @@ const (
 	// the sidebar, above the logo.
 	TrafficLightX = 18
 	TrafficLightY = 18
-	sidebarWidth  = 208
+	sidebarWidth  = 212
 	dragHeight    = 30
 )
 
@@ -23,36 +26,83 @@ var navItems = []struct {
 	ic *ui.SVG
 }{{"overview", icOverview}, {"sessions", icSessions}, {"ranking", icRanking}, {"projects", icProjects}, {"settings", icSettings}}
 
-func (a *App) appearance() string {
-	if a.d.Prefs == nil {
-		return ""
-	}
-	return a.d.Prefs.Pref(PrefAppearance)
-}
+type navMatch struct{}
+
+var (
+	navRowStyle = s.Of(
+		s.Gap(10), s.Align(s.Center), s.Padding(7.5, 10), s.Radius(9),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(colHover)),
+		s.Pressed(s.Scale(0.985)),
+		ui.Animate(&ui.Transition{Animation: quick, Colors: true, Pose: true}),
+	)
+	navRowActiveStyle = s.Of(
+		s.Hover(s.Background(s.Transparent)),
+	)
+	navIndicatorStyle = s.Of(
+		s.Position(s.Absolute), s.Top(0), s.Right(0), s.Bottom(0), s.Left(0), s.ZIndex(-1),
+		s.Radius(9), s.Background(colSelected),
+		ui.Animate(&ui.Transition{Animation: snappy, Match: navMatch{}}),
+	)
+	navIconStyle = s.Of(
+		s.FontSize(16), s.TextColor(colMuted), s.NoShrink(true),
+		s.GroupHover(s.TextColor(colInk)),
+		ui.Animate(&ui.Transition{Animation: quick, Colors: true}),
+	)
+	navIconActive = s.TextColor(colAccent)
+	navLabelStyle = s.Of(
+		s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(colMuted),
+		s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+		s.GroupHover(s.TextColor(colInk)),
+		ui.Animate(&ui.Transition{Animation: quick, Colors: true}),
+	)
+	navLabelActive = s.Of(s.FontWeight(s.Weight(650)), s.TextColor(colInk))
+
+	sideToolRowStyle = s.Of(
+		s.Gap(9), s.Align(s.Center), s.Padding(5, 10), s.Radius(8),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(colHover)),
+		s.Pressed(s.Scale(0.985)),
+		ui.Animate(&ui.Transition{Animation: snappy, Position: true, Colors: true, Pose: true, Opacity: true}),
+		s.Enter(s.Opacity(0), s.Collapse(true)),
+		s.Exit(s.Opacity(0), s.Collapse(true)),
+	)
+)
 
 // MainView is the main window's content.
-func (a *App) MainView(c *ui.Context) {
-	pal := applyTheme(c, a.appearance())
-	c.Root().Background(pal.bg)
-	ui.Row(c).Fill().Children(func() {
-		a.sidebar(c, pal)
-		ui.Box(c).Width(1).FillHeight().Background(pal.line).Shrink(0)
-		ui.Column(c.Key("page-" + a.page)).Grow(1).Basis(0).FillHeight().MinWidth(0).Children(func() {
-			// The window drags by the strip above the page, as by a title bar.
-			bar := c.TitleBar()
-			ui.Box(c).FillWidth().Height(max(dragHeight, bar.Height)).Shrink(0).DragWindow()
-			switch a.page {
-			case "sessions":
-				a.sessionsPage(c, pal)
-			case "ranking":
-				scrollPage(c, func() { a.rankingPage(c, pal) })
-			case "projects":
-				a.projectsPage(c, pal)
-			case "settings":
-				a.settingsPage(c, pal)
-			default:
-				scrollPage(c, func() { a.overviewPage(c, pal) })
-			}
+func (a *App) MainView() {
+	c := ui.Current()
+	ui.Effect(func() {
+		applyAppearance(c, a.appearance.Get())
+	})
+	c.Root().Style(s.Background(colBg))
+	titleBar := c.TitleBar()
+	ui.DynamicOn(langSig.Get, func(_ string) {
+		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			a.sidebar(titleBar)
+			ui.Box().Style(s.Width(1), s.Height(s.Fill), s.Background(colLine), s.NoShrink(true))
+			ui.Column().Style(s.Grow(1), s.Basis(0), s.Height(s.Fill), s.MinWidth(0)).Children(func() {
+				// The window drags by the strip above the page, as by a title bar.
+				ui.Box().DragWindow().Style(
+					s.Width(s.Fill),
+					s.Height(func() s.Length { return s.Px(max(dragHeight, titleBar.Get().Height)) }),
+					s.NoShrink(true),
+				)
+				ui.DynamicOn(a.page.Get, func(page string) {
+					switch page {
+					case "sessions":
+						a.sessionsPage()
+					case "ranking":
+						scrollPage(func() { a.rankingPage() })
+					case "projects":
+						a.projectsPage()
+					case "settings":
+						a.settingsPage()
+					default:
+						scrollPage(func() { a.overviewPage() })
+					}
+				})
+			})
 		})
 	})
 }
@@ -60,153 +110,181 @@ func (a *App) MainView(c *ui.Context) {
 // scrollPage is the scrolling body of a page.
 const pageMaxWidth = 1560
 
-func scrollPage(c *ui.Context, body func()) {
-	ui.Scroll(c).Grow(1).Basis(0).FillWidth().Children(func() {
+func scrollPage(body func()) {
+	ui.ScrollView().Style(s.Grow(1), s.Basis(0), s.Width(s.Fill)).Children(func() {
 		// Wide screens get a wider page, centred, not a strip on the left.
-		ui.Column(c).Padding(0, 28, 28, 28).Gap(16).MaxWidth(pageMaxWidth).FillWidth().AlignSelf(ui.Center).Children(body)
+		ui.Column().Style(
+			s.Padding(0, 28, 28, 28), s.Gap(16), s.MaxWidth(pageMaxWidth),
+			s.Width(s.Fill), s.AlignSelf(s.Center),
+		).Children(body)
 	})
 }
 
-func (a *App) sidebar(c *ui.Context, pal palette) {
-	bar := c.TitleBar()
-	top := float32(22)
-	if bar.Left > 0 {
-		// The window buttons sit at the top left: the logo goes below them.
-		top = TrafficLightY + 30
-	}
-	ui.Column(c).Width(sidebarWidth).FillHeight().Shrink(0).Background(pal.side).Padding(top, 10, 14, 10).Gap(18).Children(func() {
-		ui.Row(c).Gap(9).AlignItems(ui.Center).Padding(0, 10).DragWindow().Children(func() {
-			logo(c, pal, 22)
-			ui.Text(c, "MyToken").Font(display).FontSize(16).FontWeight(700).TextColor(pal.ink)
+func (a *App) sidebar(titleBar ui.Reader[ui.TitleBar]) {
+	ui.Column().Style(
+		s.Width(sidebarWidth), s.Height(s.Fill), s.NoShrink(true), s.Background(colSide),
+		s.Padding(func() s.Edges {
+			top := float32(22)
+			if titleBar.Get().Left > 0 {
+				// The window buttons sit at the top left: the logo goes below them.
+				top = TrafficLightY + 30
+			}
+			return s.Pad(top, 10, 14, 10)
+		}),
+		s.Gap(18),
+	).Children(func() {
+		ui.Row().DragWindow().Style(s.Gap(9), s.Align(s.Center), s.Padding(0, 10)).Children(func() {
+			logo(22)
+			ui.Text("MyToken").Style(s.Font(display), s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(colInk))
 		})
-		a.nav(c, pal)
-		ui.Scroll(c).Grow(1).Basis(0).FillWidth().Children(func() {
-			a.sideToday(c, pal)
+		a.nav()
+		ui.ScrollView().Style(s.Grow(1), s.Basis(0), s.Width(s.Fill)).Children(func() {
+			a.sideToday()
 		})
-		a.sidebarFooter(c, pal)
+		a.sidebarFooter()
 	})
 }
 
 // nav is the page list: an icon, a name and, for some pages, a live value;
-// the selection slides from page to page.
-func (a *App) nav(c *ui.Context, pal palette) {
-	list := ui.Column(c.Key("nav")).Gap(2).Role(ui.RoleList).Label(tr("navigation"))
-	mk := a.slide(c, list, "nav", "nav-"+a.page)
-	sel := pal.selected
-	list.Draw(func(p *ui.Painter, r ui.Rect) {
-		if mk.W > 0 {
-			p.Fill(ui.Rect{X: r.X + mk.X, Y: r.Y + mk.Y, W: mk.W, H: mk.H}, sel, 9)
-		}
-	})
-	list.Children(func() {
+// the selection pill slides from page to page via Transition.Match.
+func (a *App) nav() {
+	ui.Column().Role(ui.RoleList).Label(tr("navigation")).Style(s.Gap(2)).Children(func() {
 		for _, it := range navItems {
-			on := a.page == it.id
-			row := ui.Row(c.Key(it.id)).Gap(10).AlignItems(ui.Center).Padding(7, 10).Radius(9).Cursor(ui.CursorPointer)
-			a.mark("nav-"+it.id, row)
-			if row.Hovered() && !on {
-				row.Background(pal.hover.Alpha(0.6))
-			}
-			ink, icCol := pal.muted, pal.muted
-			if on {
-				ink, icCol = pal.ink, pal.accent
-			} else if row.Hovered() {
-				ink = pal.ink
-			}
-			row.Children(func() {
-				ui.Icon(c, it.ic).FontSize(16).TextColor(row.AnimateColor("ic", icCol, quick)).Shrink(0)
-				ui.Text(c, tr(it.id)).FontSize(13.5).FontWeight(map[bool]int{true: 650, false: 500}[on]).TextColor(row.AnimateColor("tx", ink, quick)).SingleLine().Shrink(1).MinWidth(0)
-				ui.Spacer(c)
-				a.navValue(c, pal, it.id)
+			id := it.id
+			ic := it.ic
+			on := func() bool { return a.page.Get() == id }
+			ui.Row().Group().Style(navRowStyle, s.When(on, navRowActiveStyle)).OnClick(func() {
+				a.goTo(id)
+			}).Children(func() {
+				ui.Show(on, func() {
+					ui.Box().PassThrough(true).Style(navIndicatorStyle)
+				})
+				ui.Icon(ic).Style(navIconStyle, s.When(on, navIconActive))
+				ui.Text(tr(id)).Style(navLabelStyle, s.When(on, navLabelActive))
+				ui.Spacer()
+				a.navValue(id)
 			})
-			if row.Clicked() {
-				a.goTo(it.id)
-			}
 		}
 	})
 }
 
 // navValue is a page's live value beside its name.
-func (a *App) navValue(c *ui.Context, pal palette, page string) {
-	if !a.ov.ready {
-		return
-	}
+func (a *App) navValue(page string) {
 	switch page {
 	case "overview":
-		ui.Text(c, fmtUSDShort(a.ov.today.CostUSD)).FontSize(12).TextColor(pal.muted).FontFeatures("tnum").NoWrap().
-			ContentTransition(ui.ContentTransition{Numeric: true})
+		ui.Show(func() bool { return a.ov.Get().ready }, func() {
+			ui.Text(func() string {
+				return fmtMoneyShort(curSig.Get(), a.ov.Get().today.CostUSD)
+			}).Style(s.FontSize(12), s.TextColor(colMuted), tabularStyle, s.NoWrap(true)).
+				ContentTransition(ui.ContentTransition{Numeric: true})
+		})
 	case "sessions":
-		if n := len(a.ov.active); n > 0 {
-			ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-				liveDot(c, pal)
-				ui.Text(c, itoa(n)).FontSize(12).TextColor(pal.muted).FontFeatures("tnum").NoWrap()
+		ui.Show(func() bool { return a.ov.Get().ready && len(a.active.Get()) > 0 }, func() {
+			ui.Row().Style(s.Gap(5), s.Align(s.Center)).Children(func() {
+				liveDot()
+				ui.Text(func() string {
+					return strconv.Itoa(len(a.active.Get()))
+				}).Style(s.FontSize(12), s.TextColor(colMuted), tabularStyle, s.NoWrap(true))
 			})
-		}
+		})
 	}
 }
 
 // liveDot is the green dot of something running, breathing unless motion
 // is reduced.
-func liveDot(c *ui.Context, pal palette) {
-	good := pal.good
-	still := c.Preferences().ReduceMotion
-	ui.Box(c).Size(10, 10).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+func liveDot() {
+	ui.Box().Style(s.Width(10), s.Height(10), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
 		cx, cy := r.X+r.W/2, r.Y+r.H/2
-		if !still {
+		if !p.ReduceMotion() {
 			k := float32(p.Now().UnixMilli()%2000) / 2000
 			rad := 3 + 2.5*k
-			p.Fill(ui.Rect{X: cx - rad, Y: cy - rad, W: rad * 2, H: rad * 2}, good.Alpha(0.35*(1-k)), rad)
-			p.After(liveFrame)
+			p.Fill(ui.Rect{X: cx - rad, Y: cy - rad, W: rad * 2, H: rad * 2}, colGood.Alpha(0.35*(1-k)), rad)
+			p.RepaintAfter(liveFrame)
 		}
-		p.Fill(ui.Rect{X: cx - 3, Y: cy - 3, W: 6, H: 6}, good, 3)
+		p.Fill(ui.Rect{X: cx - 3, Y: cy - 3, W: 6, H: 6}, colGood, 3)
 	})
 }
 
-// sideToday lists today's spend by tool under the pages.
-func (a *App) sideToday(c *ui.Context, pal palette) {
-	if !a.ov.ready || len(a.ov.todayTools) == 0 {
-		return
-	}
-	ui.Column(c).Gap(4).Children(func() {
-		ui.Text(c, tr("today")).FontSize(11).FontWeight(650).TextColor(pal.faint).Padding(0, 10, 4, 10)
-		for _, b := range a.ov.todayTools {
-			if b.CostUSD <= 0 {
-				continue
+// sideToday lists today's spend by tool under the pages; clicking a tool
+// jumps to Sessions filtered to that tool.
+func (a *App) sideToday() {
+	tools := ui.NewMemoFunc(func() []query.Bucket {
+		ov := a.ov.Get()
+		if !ov.ready {
+			return nil
+		}
+		var out []query.Bucket
+		for _, b := range ov.todayTools {
+			if b.CostUSD > 0 {
+				out = append(out, b)
 			}
-			h := model.Harness(b.Key)
-			ui.Row(c.Key("st-"+b.Key)).Gap(9).AlignItems(ui.Center).Padding(4, 10).
-				Transition(ui.ElementTransition{Animation: &snappy, Position: true, Enter: &ui.Motion{Opacity: 0, Collapse: true}, Exit: &ui.Motion{Opacity: 0, Collapse: true}}).
-				Children(func() {
-					toolBadge(c, h, 18)
-					ui.Text(c, h.DisplayName()).FontSize(12.5).TextColor(pal.ink.Alpha(0.85)).SingleLine().Shrink(1).MinWidth(0)
-					ui.Spacer(c)
-					ui.Text(c, fmtUSDShort(b.CostUSD)).FontSize(12).TextColor(pal.muted).FontFeatures("tnum").NoWrap().
+		}
+		return out
+	}, nil)
+	ui.Show(func() bool { return len(tools.Get()) > 0 }, func() {
+		ui.Column().Style(s.Gap(2)).Children(func() {
+			ui.Text(tr("today")).Style(s.FontSize(11), s.FontWeight(s.Weight(650)), s.TextColor(colFaint), s.Padding(0, 10, 4, 10))
+			ui.For(tools, func(b query.Bucket) string { return b.Key }, func(b query.Bucket) {
+				h := model.Harness(b.Key)
+				cost := b.CostUSD
+				ui.Row().Style(sideToolRowStyle).OnClick(func() {
+					a.openToolSessions(h)
+				}).Children(func() {
+					toolBadge(h, 18)
+					ui.Text(h.DisplayName()).Style(s.FontSize(12.5), s.TextColor(colInk.Alpha(0.88)), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
+					ui.Spacer()
+					ui.Text(func() string {
+						return fmtMoneyShort(curSig.Get(), cost)
+					}).Style(s.FontSize(12), s.TextColor(colMuted), tabularStyle, s.NoWrap(true)).
 						ContentTransition(ui.ContentTransition{Numeric: true})
 				})
-		}
+			})
+		})
 	})
+}
+
+// openToolSessions switches to Sessions filtered by tool h.
+func (a *App) openToolSessions(h model.Harness) {
+	a.ssQuery.Set("")
+	a.ssTool.Set(string(h))
+	a.ssSel.Set("")
+	if a.page.Peek() != "sessions" {
+		a.page.Set("sessions")
+	}
+	a.loadSessions()
 }
 
 // sidebarFooter says what is running, or that nothing is.
-func (a *App) sidebarFooter(c *ui.Context, pal palette) {
-	if !a.ov.ready {
-		return
-	}
-	act := a.ov.active
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(10, 12).Radius(10).Background(pal.card.Alpha(0.6)).Children(func() {
-		if len(act) == 0 {
-			ui.Box(c).Size(6, 6).Radius(3).Background(pal.faint).Shrink(0)
-			caption(c, pal, tr("idle")).FontSize(11.5)
-			return
-		}
-		liveDot(c, pal)
-		caption(c, pal, trf("sessionsLive", len(act))).FontSize(11.5).SingleLine()
+func (a *App) sidebarFooter() {
+	ui.Show(func() bool { return a.ov.Get().ready }, func() {
+		hasLive := func() bool { return len(a.active.Get()) > 0 }
+		ui.Row().Style(
+			s.Gap(8), s.Align(s.Center), s.Padding(9, 12), s.Radius(10),
+			s.Background(colCard.Alpha(0.75)), s.BorderWidth(1), s.BorderColor(colLine),
+			s.When(hasLive, s.Cursor(s.CursorPointer), s.Hover(s.Background(colCard), s.BorderColor(colCardBorderHover))),
+			ui.Animate(&ui.Transition{Animation: quick, Colors: true}),
+		).OnClick(func() {
+			if len(a.active.Peek()) > 0 {
+				a.goTo("sessions")
+			}
+		}).Children(func() {
+			ui.Show(hasLive, func() {
+				liveDot()
+				caption(func() string {
+					return trf("sessionsLive", len(a.active.Get()))
+				}).Style(s.FontSize(11.5), s.TextColor(colInk), s.SingleLine(true))
+			}, func() {
+				ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(colFaint), s.NoShrink(true))
+				caption(tr("idle")).Style(s.FontSize(11.5))
+			})
+		})
 	})
 }
 
 // logo is the app's mark, the app icon without its tile's margin: the
 // live orb in a quota ring (resources/icon-src/render.py draws both).
-func logo(c *ui.Context, pal palette, size float32) ui.Element {
-	return ui.Image(c, logoBitmap).Size(size, size).Shrink(0)
+func logo(size float32) ui.Element {
+	return ui.Image(logoBitmap).Style(s.Width(size), s.Height(size), s.NoShrink(true))
 }
 
 //go:embed logo.png

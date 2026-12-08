@@ -6,6 +6,7 @@ import (
 	"sort"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/nerv-base/mytoken/internal/model"
 	"github.com/nerv-base/mytoken/internal/query"
@@ -13,36 +14,46 @@ import (
 
 var rankDims = []string{"dimTool", "dimModel", "dimProvider"}
 
-func (a *App) rankingPage(c *ui.Context, pal palette) {
-	rk := &a.rk
-	pageHeader(c, pal, tr("ranking"), func() {
-		if rangePicker(c, &a.rangeSel) {
-			a.rangeChanged()
-		}
+var rankRowStyle = s.Of(
+	s.Gap(12), s.Align(s.Center), s.Padding(6, 10), s.Radius(10),
+	s.Hover(s.Background(colHover)),
+	ui.Animate(&ui.Transition{Animation: quick, Colors: true}),
+)
+
+func (a *App) rankingPage() {
+	pageHeader(tr("ranking"), func() {
+		rangePicker("rk-range", a.rangeSel, false, a.rangeChanged)
 	})
-	errorLine(c, pal, rk.err)
-	if !rk.ready {
-		emptyState(c, pal, tr("loading"), "")
-		return
-	}
-	a.heatmapCard(c, pal)
-	a.rcard(c, pal, "ranking1", 0, false).Children(func() {
-		cardTitle(c, pal, tr("costRanking"), func() {
-			ui.Segmented(c, &a.rkDim, tr(rankDims[0]), tr(rankDims[1]), tr(rankDims[2])).Label(tr("rankBy"))
+	errorBanner(func() string { return a.rk.Get().err })
+	ui.Show(func() bool { return a.rk.Get().ready }, func() {
+		a.heatmapCard()
+		el, _ := rcard(0, false)
+		el.Children(func() {
+			cardTitle(tr("costRanking"), func() {
+				pills("rk-dim", a.rkDim, false, nil, tr(rankDims[0]), tr(rankDims[1]), tr(rankDims[2]))
+			})
+			ui.Dynamic(func() {
+				rk := a.rk.Get()
+				dim := a.rkDim.Get()
+				rows := rk.dims[dim]
+				if len(rows) == 0 {
+					caption(tr("noUsage"))
+					return
+				}
+				top := rows[0].CostUSD
+				ui.Column().Style(s.Gap(4)).Children(func() {
+					for i, b := range rows {
+						a.rankRow(dim, i, b, top, rk.totalCost)
+					}
+				})
+			})
 		})
-		rows := rk.dims[a.rkDim]
-		if len(rows) == 0 {
-			caption(c, pal, tr("noUsage"))
-			return
-		}
-		top := rows[0].CostUSD
-		for i, b := range rows {
-			a.rankRow(c.Key(fmt.Sprint(a.rkDim, b.Key)), pal, i, b, top, rk.totalCost)
-		}
+	}, func() {
+		emptyState(tr("loading"), "")
 	})
 }
 
-func (a *App) rankRow(c *ui.Context, pal palette, i int, b query.Bucket, top, total float64) {
+func (a *App) rankRow(dim, i int, b query.Bucket, top, total float64) {
 	label := b.Label
 	if label == "" {
 		label = b.Key
@@ -52,152 +63,192 @@ func (a *App) rankRow(c *ui.Context, pal palette, i int, b query.Bucket, top, to
 	}
 	col := seriesAt(i)
 	var lead func()
-	if a.rkDim == 0 {
+	if dim == 0 {
 		h := model.Harness(b.Key)
 		label = h.DisplayName()
 		col = harnessColor(h)
-		lead = func() { toolBadge(c, h, 22) }
+		lead = func() { toolBadge(h, 22) }
 	}
-	ui.Row(c).Gap(12).AlignItems(ui.Center).Padding(4, 0).Children(func() {
-		rankNo(c, pal, i+1)
-		ui.Column(c).Gap(6).Grow(1).Basis(0).MinWidth(0).Children(func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+	ui.Row().Style(rankRowStyle).Children(func() {
+		rankNo(i + 1)
+		ui.Column().Style(s.Gap(6), s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 				if lead != nil {
 					lead()
 				}
-				ui.Text(c, label).FontSize(13.5).FontWeight(600).TextColor(pal.ink).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
-				ui.Spacer(c)
-				caption(c, pal, trf("rankSub", fmtTokens(shown(b.Tokens)), fmtInt(b.Requests))).NoWrap().FontFeatures("tnum")
+				ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(colInk), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
+				ui.Spacer()
+				caption(trf("rankSub", fmtTokens(shown(b.Tokens)), fmtInt(b.Requests))).Style(s.NoWrap(true), tabularStyle)
 			})
-			bar(c, pal, frac(b.CostUSD, top), col).Height(6)
+			bar(frac(b.CostUSD, top), col, 6)
 		})
-		ui.Column(c).Gap(2).AlignItems(ui.End).Width(96).Shrink(0).Children(func() {
-			ui.Text(c, costText(b.CostUSD, b.Unpriced, b.Requests)).FontSize(14).FontWeight(700).TextColor(pal.ink).FontFeatures("tnum").NoWrap()
-			caption(c, pal, fmtPct(frac(b.CostUSD, total))).FontSize(11).FontFeatures("tnum")
+		ui.Column().Style(s.Gap(2), s.Align(s.End), s.Width(96), s.NoShrink(true)).Children(func() {
+			ui.Text(func() string {
+				return costTextMoney(curSig.Get(), b.CostUSD, b.Unpriced, b.Requests)
+			}).Style(s.FontSize(14), s.FontWeight(s.Bold), s.TextColor(colInk), tabularStyle, s.NoWrap(true))
+			caption(fmtPct(frac(b.CostUSD, total))).Style(s.FontSize(11), tabularStyle)
 		})
 	})
 }
 
 // rankNo is a rank number; the first three stand out.
-func rankNo(c *ui.Context, pal palette, n int) {
-	bg, fg := pal.well, pal.muted
+func rankNo(n int) {
+	bg, fg := colWell, colMuted
 	switch n {
 	case 1:
-		bg, fg = ui.Hex("#F0B83C").Alpha(0.22), ui.Hex("#B7801A")
+		bg, fg = s.Hex("#F0B83C").Alpha(0.22), colGoldFg
 	case 2:
-		bg, fg = ui.Hex("#9AA3B2").Alpha(0.22), ui.Hex("#687284")
+		bg, fg = s.Hex("#9AA3B2").Alpha(0.22), colSilverFg
 	case 3:
-		bg, fg = ui.Hex("#D08A5B").Alpha(0.22), ui.Hex("#A0623A")
+		bg, fg = s.Hex("#D08A5B").Alpha(0.22), colBronzeFg
 	}
-	if pal.dark && n <= 3 {
-		fg = fg.Mix(ui.RGB(255, 255, 255), 0.35)
-	}
-	ui.Column(c).Size(26, 26).Radius(8).Background(bg).Center().Shrink(0).Children(func() {
-		ui.Text(c, fmt.Sprint(n)).FontSize(12).FontWeight(700).TextColor(fg).FontFeatures("tnum")
+	ui.Column().Style(s.Width(26), s.Height(26), s.Radius(8), s.Background(bg), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+		ui.Text(fmt.Sprint(n)).Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(fg), tabularStyle)
 	})
 }
 
 const cellGap = 3
 
 // heatmapCard is a year of daily cost, a week per column, with streaks.
-func (a *App) heatmapCard(c *ui.Context, pal palette) {
-	rk := &a.rk
-	a.rcard(c, pal, "ranking2", 1, false).Children(func() {
-		cardTitle(c, pal, tr("yearActivity"), nil)
-		ui.Row(c).Gap(28).Wrap().Children(func() {
-			streakStat(c, pal, tr("streakNow"), trn("daysN", rk.streak))
-			streakStat(c, pal, tr("streakBest"), trn("daysN", rk.best))
-			streakStat(c, pal, tr("activeDays"), trn("daysN", rk.activeDays))
-			if rk.topDay.CostUSD > 0 {
-				streakStat(c, pal, tr("topDay"), fmtUSD(rk.topDay.CostUSD)+" · "+fmtDate(rk.topDay.Day))
-			}
+func (a *App) heatmapCard() {
+	el, rv := rcard(1, false)
+	el.Children(func() {
+		cardTitle(tr("yearActivity"), nil)
+		ui.Row().Style(s.Gap(28), s.Wrap(true)).Children(func() {
+			streakStat(tr("streakNow"), func() string { return trn("daysN", a.rk.Get().streak) })
+			streakStat(tr("streakBest"), func() string { return trn("daysN", a.rk.Get().best) })
+			streakStat(tr("activeDays"), func() string { return trn("daysN", a.rk.Get().activeDays) })
+			ui.Show(func() bool { return a.rk.Get().topDay.CostUSD > 0 }, func() {
+				streakStat(tr("topDay"), func() string {
+					td := a.rk.Get().topDay
+					return fmtMoney(curSig.Get(), td.CostUSD) + " · " + fmtDate(td.Day)
+				})
+			})
 		})
-		levels := heatLevels(rk.year)
-		ramp := heatRamp(pal)
-		weeks := (len(rk.year) + 6) / 7
-		// The weeks share the card's width; cells stay square.
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Row(c).FillWidth().Height(14).Gap(cellGap).Children(func() {
-				last := time.Month(0)
-				for w := range weeks {
-					label := ""
-					if i := w * 7; i < len(rk.year) {
-						if m := rk.year[i].Day.Month(); m != last {
-							last = m
-							if w < weeks-2 {
-								label = fmtMonthShort(rk.year[i].Day)
+		ui.Dynamic(func() {
+			rk := a.rk.Get()
+			levels := heatLevels(rk.year)
+			weeks := (len(rk.year) + 6) / 7
+			ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Height(14), s.Gap(cellGap)).Children(func() {
+					last := time.Month(0)
+					lastLabelW := -10
+					for w := range weeks {
+						label := ""
+						if i := w * 7; i < len(rk.year) {
+							if m := rk.year[i].Day.Month(); m != last {
+								last = m
+								// Skip a 1–2 week stub at the left edge so the first
+								// full month isn't suppressed by spacing.
+								stub := w == 0 && (w+2)*7 < len(rk.year) && rk.year[(w+2)*7].Day.Month() != m
+								if !stub && w < weeks-2 && w-lastLabelW >= 3 {
+									label = fmtMonthShort(rk.year[i].Day)
+									lastLabelW = w
+								}
 							}
 						}
+						ui.Box().Style(s.Grow(1), s.Basis(0), s.Height(14)).Children(func() {
+							if label != "" {
+								caption(label).Style(s.FontSize(10), s.Position(s.Absolute), s.Left(0), s.Top(0), s.NoWrap(true))
+							}
+						})
 					}
-					ui.Box(c.Key(w)).Grow(1).Basis(0).Height(14).Children(func() {
-						if label != "" {
-							caption(c, pal, label).FontSize(10).Absolute().Left(0).Top(0).NoWrap()
-						}
-					})
-				}
+				})
+				a.heatGrid(rv, rk.year, levels, weeks)
 			})
-			a.heatGrid(c, pal, rk.year, levels, ramp, weeks)
 		})
-		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-			ui.Spacer(c)
-			caption(c, pal, tr("less")).FontSize(10)
-			for _, col := range ramp {
-				ui.Box(c).Size(10, 10).Radius(2.5).Background(col)
+		ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+			ui.Spacer()
+			caption(tr("less")).Style(s.FontSize(10))
+			for _, col := range heatRampColors {
+				ui.Box().Style(s.Width(10), s.Height(10), s.Radius(2.5), s.Background(col))
 			}
-			caption(c, pal, tr("more")).FontSize(10)
+			caption(tr("more")).Style(s.FontSize(10))
 		})
 	})
+}
+
+// heatRampColors are the five intensity steps defined once at package level.
+var heatRampColors = [5]s.Color{
+	colWell,
+	colWell.Mix(colAccent, 0.28),
+	colWell.Mix(colAccent, 0.50),
+	colWell.Mix(colAccent, 0.75),
+	colAccent,
 }
 
 // heatGrid paints the year's cells. They come in as a wave from the oldest
 // week to today, then breathe: a slow swell of light runs across the
 // active days and today's cell pulses. Hovering a day names it.
-func (a *App) heatGrid(c *ui.Context, pal palette, year []query.Point, levels []int, ramp [5]ui.Color, weeks int) {
-	box := ui.Box(c.Key("heat-grid")).FillWidth().AspectRatio(float32(weeks) / 7)
-	rv := a.mo.cur
-	target := float32(0)
-	if rv.seen {
-		target = 1
+func (a *App) heatGrid(rv reveal, year []query.Point, levels []int, weeks int) {
+	if weeks == 0 {
+		return
 	}
-	in := box.AnimateTo("in", target, delayed(ui.Animation{Duration: 1600 * time.Millisecond, Ease: easeOut}, rv.delay+100*time.Millisecond))
-	still := c.Preferences().ReduceMotion
-	if still {
-		in = 1
-	}
-	px, py, over := box.PointerPosition()
-	accent, ink := pal.accent, pal.ink
-	dark := pal.dark
+	in := ui.NewAnimated(0, delayed(ui.Animation{Duration: 1500 * time.Millisecond, Ease: easeOut}, rv.delay+100*time.Millisecond))
+	ui.Watch(rv.isSeen, func(seen, _ bool) {
+		if seen {
+			in.Animate(1, delayed(ui.Animation{Duration: 1500 * time.Millisecond, Ease: easeOut}, rv.delay+100*time.Millisecond))
+		}
+	})
+	ptr := ui.NewSignal(ui.Point{X: -1, Y: -1})
+	box := ui.Box().Style(s.Width(s.Fill), s.AspectRatio(float32(weeks)/7)).
+		OnPointerMove(func(x, y float32) { ptr.Set(ui.Point{X: x, Y: y}) }).
+		OnHover(func(over bool) {
+			if !over {
+				ptr.Set(ui.Point{X: -1, Y: -1})
+			}
+		})
+	ui.Effect(func() {
+		_ = in.Get()
+		_ = ptr.Get()
+		_ = curSig.Get()
+		box.Repaint()
+	})
 	box.Draw(func(p *ui.Painter, r ui.Rect) {
 		if weeks == 0 {
 			return
 		}
+		th := p.Theme()
+		dark := th.Dark
+		accent := th.Resolve(colAccent)
+		ink := th.Resolve(colInk)
+		var ramp [5]s.Color
+		for i, c := range heatRampColors {
+			ramp[i] = th.Resolve(c)
+		}
+
 		size := min((r.W-cellGap*float32(weeks-1))/float32(weeks), (r.H-cellGap*6)/7)
 		slot := size + cellGap
 		t := float64(p.Now().UnixMilli()%600000) / 1000
-		breathing := !still && in >= 1
+		still := p.ReduceMotion()
+		inV := in.Peek()
+		if still {
+			inV = 1
+		}
+		breathing := !still && inV >= 1
+		pt := ptr.Peek()
 		hover := -1
-		if over {
-			w, d := int(px/slot), int(py/slot)
+		if pt.X >= 0 && pt.Y >= 0 && slot > 0 {
+			w, d := int(pt.X/slot), int(pt.Y/slot)
 			if w >= 0 && w < weeks && d >= 0 && d < 7 && w*7+d < len(year) {
 				hover = w*7 + d
 			}
 		}
 		last := len(year) - 1
-		for i, pt := range year {
+		for i, day := range year {
 			w, d := i/7, i%7
 			// Entrance: the oldest week first, a column at a time.
-			k := clamp01((float64(in)*1.5 - float64(w)/float64(weeks)) * 2)
+			k := clamp01((float64(inV)*1.5 - float64(w)/float64(weeks)) * 2)
 			if k <= 0 {
 				continue
 			}
 			k = outQuint(k)
-			s := size * float32(0.55+0.45*k)
-			x := r.X + float32(w)*slot + (size-s)/2
-			y := r.Y + float32(d)*slot + (size-s)/2
+			sz := size * float32(0.55+0.45*k)
+			x := r.X + float32(w)*slot + (size-sz)/2
+			y := r.Y + float32(d)*slot + (size-sz)/2
 			col := ramp[levels[i]]
 			if breathing && levels[i] > 0 {
-				// A swell of light travels from left to right every
-				// seven seconds, stronger on the busier days.
+				// A swell of light travels from left to right every seven seconds.
 				ph := t/7 - (float64(w)+float64(d)*0.35)/float64(weeks)*1.3
 				swell := math.Pow(0.5+0.5*math.Sin(2*math.Pi*ph), 3)
 				col = col.Mix(accent, float32(swell*0.10*float64(levels[i])))
@@ -205,39 +256,40 @@ func (a *App) heatGrid(c *ui.Context, pal palette, year []query.Point, levels []
 					col = col.Mix(ink, float32(swell*0.05*float64(levels[i])))
 				}
 			}
-			p.Fill(ui.Rect{X: x, Y: y, W: s, H: s}, col.Alpha(float32(k)), min(3, s/3))
-			if i == last && pt.CostUSD > 0 && breathing {
+			p.Fill(ui.Rect{X: x, Y: y, W: sz, H: sz}, col.Alpha(float32(k)), min(3, sz/3))
+			if i == last && day.CostUSD > 0 && breathing {
 				// Today breathes.
 				b := float32(0.5 + 0.5*math.Sin(2*math.Pi*t/2.6))
 				g := 1.5 + 2.5*b
-				p.Stroke(ui.Rect{X: x - g, Y: y - g, W: s + 2*g, H: s + 2*g}, accent.Alpha(0.15+0.35*(1-b)), 3+g, 1.5)
+				// Note MyGo 1.0 Painter.Border takes (rect, color, width, radius).
+				p.Border(ui.Rect{X: x - g, Y: y - g, W: sz + 2*g, H: sz + 2*g}, accent.Alpha(0.15+0.35*(1-b)), 1.5, 3+g)
 			}
 			if i == hover {
-				p.Stroke(ui.Rect{X: x - 1.5, Y: y - 1.5, W: s + 3, H: s + 3}, ink.Alpha(0.7), 4, 1.5)
+				p.Border(ui.Rect{X: x - 1.5, Y: y - 1.5, W: sz + 3, H: sz + 3}, ink.Alpha(0.75), 1.5, 4)
 			}
 		}
 		if hover >= 0 {
-			pt := year[hover]
+			day := year[hover]
 			hx := r.X + float32(hover/7)*slot + size/2
-			lines := []string{fmtDateYear(pt.Day), fmtUSD(pt.CostUSD) + "  ·  " + fmtTokens(shown(pt.Tokens)) + " Token"}
+			lines := []string{fmtDateYear(day.Day), fmtMoney(curSig.Peek(), day.CostUSD) + "  ·  " + fmtTokens(shown(day.Tokens)) + " Token"}
 			ty := r.Y + float32(hover%7)*slot - 4
 			if ty > r.Y+r.H/2 {
 				ty -= 48
 			} else {
 				ty += size + 8
 			}
-			tooltip(p, pal, hx, ty, r, lines, 1)
+			tooltip(p, hx, ty, r, lines, 1)
 		}
-		if in < 1 || breathing {
-			p.After(33 * time.Millisecond)
+		if inV < 1 || breathing {
+			p.RepaintAfter(33 * time.Millisecond)
 		}
 	})
 }
 
-func streakStat(c *ui.Context, pal palette, label, value string) {
-	ui.Column(c).Gap(2).Children(func() {
-		ui.Text(c, value).FontSize(16).FontWeight(700).TextColor(pal.ink).FontFeatures("tnum").NoWrap()
-		caption(c, pal, label).FontSize(11)
+func streakStat[V ui.StringValue](label string, value V) {
+	ui.Column().Style(s.Gap(2)).Children(func() {
+		ui.Text(value).Style(s.Font(display), s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(colInk), tabularStyle, s.NoWrap(true))
+		caption(label).Style(s.FontSize(11))
 	})
 }
 
@@ -274,10 +326,4 @@ func heatLevels(days []query.Point) []int {
 		}
 	}
 	return out
-}
-
-func heatRamp(pal palette) [5]ui.Color {
-	a := pal.accent
-	base := pal.well
-	return [5]ui.Color{base, base.Mix(a, 0.28), base.Mix(a, 0.5), base.Mix(a, 0.75), a}
 }

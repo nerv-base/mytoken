@@ -14,8 +14,8 @@ import (
 //
 // The shader in glow/ is MyGo's chat-glow example (examples/chat-glow,
 // MIT License, Copyright (c) 2026 MyGo contributors; see glow/LICENSE). It is
-// paint-only and asks for its next frame itself, only
-// while a session is running; at rest it draws once and stops.
+// paint-only and asks for its next frame itself, only while a session is
+// running; at rest it draws once and stops.
 
 var (
 	//go:embed glow/palette.kage
@@ -41,11 +41,11 @@ func glowSecs(p *ui.Painter) float32 { return float32(p.Now().Sub(glowEpoch).Sec
 // drawOrb draws the orb in r; energy runs from 0 (resting) to 1 (busy).
 // While live it breathes: it swells and settles every few seconds, its
 // light brightening and its blobs folding further on each breath.
-func drawOrb(p *ui.Painter, r ui.Rect, energy float32, live bool, pal palette) {
+func drawOrb(p *ui.Painter, r ui.Rect, energy float32, live bool) {
 	if !p.Accelerated() {
 		d := min(r.W, r.H) / 1.25
 		p.FillGradient(ui.Rect{X: r.X + (r.W-d)/2, Y: r.Y + (r.H-d)/2, W: d, H: d},
-			ui.LinearGradient{From: pal.accent2, To: pal.accent, Angle: 135, Oklab: true}, d/2)
+			ui.LinearGradient{From: colAccent2, To: colAccent, Angle: 135, Oklab: true}, d/2)
 		return
 	}
 	secs := glowSecs(p)
@@ -62,6 +62,6 @@ func drawOrb(p *ui.Painter, r ui.Rect, energy float32, live bool, pal palette) {
 	rr := ui.Rect{X: r.X + (r.W-d)/2, Y: r.Y + (r.H-d)/2, W: d, H: d}
 	glowOrb.Draw(p, rr, shader.Options{Values: orbValues.Float(orbPhase, t).Float(orbEnergy, e)})
 	if live {
-		p.After(glowFrame)
+		p.RepaintAfter(glowFrame)
 	}
 }

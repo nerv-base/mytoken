@@ -7,15 +7,18 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// App is the interface's state. Every field is read and written on the UI
+// App is the interface's state. Every signal is read and written on the UI
 // thread only: data is computed by background jobs whose results are
-// applied through Deps.Post, so a view never waits on the index.
+// applied through Deps.Post, so views never wait on the index.
 type App struct {
 	d Deps
 
-	page string // "overview", "sessions", "ranking", "projects", "settings"
+	page       *ui.Signal[string] // "overview", "sessions", "ranking", "projects", "settings"
+	appearance *ui.Signal[string] // "", "light", "dark"
 
-	ov      overview
+	ov      *ui.Signal[overview]
+	active  *ui.Signal[[]activeSession]
+	quotas  *ui.Signal[[]Quota]
 	ovJob   job
 	liveJob job // the running sessions' speed, refreshed between requests
 	// trayTitle is the menu-bar text last set.
@@ -23,53 +26,47 @@ type App struct {
 	trayTitleSet bool
 	// recent caches running sessions' last hour of requests.
 	recent recentEvents
-	// chartRange is the overview chart's range: 0 = 7, 1 = 30, 2 = 90 days.
-	chartRange int
+	// chartRange is the overview breakdown range: 0 = 7, 1 = 30, 2 = 90 days.
+	chartRange *ui.Signal[int]
 	// spendTab is the spend card's view: 0 = this month, 1 = today's clock.
-	spendTab int
+	spendTab *ui.Signal[int]
 	// tokRange is the token card's range (index of rangeDays).
-	tokRange int
+	tokRange *ui.Signal[int]
 	// tokAll is the token card's all-time series, read when its All tab is
 	// chosen; the overview itself only carries the last 90 days. tokScratch is
-	// the buffer the card folds a range's few days into, so the view can be
-	// rebuilt every frame without allocating bars.
-	tokAll     tokenAll
+	// the buffer the card folds a range's few days into.
+	tokAll     *ui.Signal[tokenAll]
 	tokAllJob  job
 	tokScratch []tokenBar
 	// quotaAll shows every quota account instead of the first rows.
-	quotaAll bool
+	quotaAll *ui.Signal[bool]
 	// deck is the running-sessions card deck: which session is in front,
 	// which way the last switch went, and its auto-advance.
 	deck deckState
-	// mo is the motion state: which cards revealed, where markers were.
-	mo motion
 
-	rk    ranking
+	rk    *ui.Signal[ranking]
 	rkJob job
-	// rkRange and the other ranges index rangeDays.
-	rkRange, rkDim int
+	// rkDim picks tool (0), model (1) or provider (2).
+	rkDim *ui.Signal[int]
 
-	pj     projects
+	pj     *ui.Signal[projects]
 	pjJob  job
-	pjSel  string
-	pjd    projectDetail
+	pjSel  *ui.Signal[string]
+	pjd    *ui.Signal[projectDetail]
 	pjdJob job
-	pjList ui.ListState
 
-	ss      sessions
+	ss      *ui.Signal[sessions]
 	ssJob   job
-	ssQuery string
+	ssQuery *ui.Signal[string]
 	// ssSort picks the list order (0 newest, 1 costliest); ssTool keeps
 	// one tool's sessions ("" all).
-	ssSort   int
-	ssTool   string
-	ssSel    int
-	ssList   ui.ListState
-	sd       sessionDetail
-	sdJob    job
-	sdEvents ui.ListState
+	ssSort *ui.Signal[int]
+	ssTool *ui.Signal[string]
+	ssSel  *ui.Signal[string]
+	sd     *ui.Signal[sessionDetail]
+	sdJob  job
 
-	rangeSel int // shared by Sessions, Ranking and Projects
+	rangeSel *ui.Signal[int] // shared by Sessions, Ranking and Projects
 
 	set settingsState
 
@@ -84,10 +81,37 @@ var rangeDays = []int{7, 30, 90, 0}
 
 // New returns the interface over d. Call Start to begin loading.
 func New(d Deps) *App {
-	a := &App{d: d, page: "overview", ssSel: -1, rangeSel: 1, chartRange: 1, tokRange: 1}
+	a := &App{
+		d:          d,
+		page:       ui.NewSignal("overview"),
+		appearance: ui.NewSignal(""),
+		ov:         ui.NewSignalFunc(overview{}, nil),
+		active:     ui.NewSignalFunc([]activeSession(nil), nil),
+		quotas:     ui.NewSignalFunc([]Quota(nil), nil),
+		chartRange: ui.NewSignal(1),
+		spendTab:   ui.NewSignal(0),
+		tokRange:   ui.NewSignal(1),
+		tokAll:     ui.NewSignalFunc(tokenAll{}, nil),
+		quotaAll:   ui.NewSignal(false),
+		deck:       deckState{front: ui.NewSignal("")},
+		rk:         ui.NewSignalFunc(ranking{}, nil),
+		rkDim:      ui.NewSignal(0),
+		pj:         ui.NewSignalFunc(projects{}, nil),
+		pjSel:      ui.NewSignal(""),
+		pjd:        ui.NewSignalFunc(projectDetail{}, nil),
+		ss:         ui.NewSignalFunc(sessions{}, nil),
+		ssQuery:    ui.NewSignal(""),
+		ssSort:     ui.NewSignal(0),
+		ssTool:     ui.NewSignal(""),
+		ssSel:      ui.NewSignal(""),
+		sd:         ui.NewSignalFunc(sessionDetail{}, nil),
+		rangeSel:   ui.NewSignal(1),
+	}
+	a.set = newSettingsState(a)
 	a.ctx, a.cancel = context.WithCancel(context.Background())
 	if d.Prefs != nil {
 		setLang(d.Prefs.Pref(PrefLang))
+		a.appearance.Set(d.Prefs.Pref(PrefAppearance))
 		a.applyCurrency()
 	}
 	return a
@@ -154,7 +178,7 @@ func (a *App) Stop() {
 func (a *App) QuotasChanged() {
 	a.post(func() {
 		if a.d.Quotas != nil {
-			a.ov.quotas = a.d.Quotas()
+			a.quotas.Set(a.d.Quotas())
 			a.updateTray()
 		}
 	})
@@ -180,13 +204,14 @@ func (a *App) post(fn func()) {
 func (a *App) dataChanged() {
 	a.loadOverview()
 	a.reloadPage()
-	if a.page == "settings" {
+	if a.page.Peek() == "settings" {
 		a.loadSettings()
 	}
 	// The token card's all-time series is read apart from the overview; once
 	// it has been read it follows new data like the rest, but only while the
 	// card is on screen, since no other page draws it.
-	if a.page == "overview" && a.tokAllTime() && (a.tokAll.ready || a.tokAll.err != "") {
+	ta := a.tokAll.Peek()
+	if a.page.Peek() == "overview" && a.tokAllTime() && (ta.ready || ta.err != "") {
 		a.loadTokenAll()
 	}
 }
@@ -200,7 +225,7 @@ const liveEvery = 2 * time.Second
 // running.
 func (a *App) liveTick() {
 	q := a.d.Query
-	if q == nil || len(a.ov.active) == 0 {
+	if q == nil || len(a.active.Peek()) == 0 {
 		return
 	}
 	now := a.now()
@@ -210,7 +235,7 @@ func (a *App) liveTick() {
 			if err != nil {
 				return
 			}
-			a.ov.active = active
+			a.active.Set(active)
 			a.updateTray()
 		}
 	})
@@ -218,12 +243,12 @@ func (a *App) liveTick() {
 
 func (a *App) minuteTick() {
 	day := dayStart(a.now())
-	if !day.Equal(a.ov.day) {
+	if !day.Equal(a.ov.Peek().day) {
 		a.dataChanged()
 		return
 	}
 	// Active sessions age out with the clock alone.
-	if len(a.ov.active) > 0 {
+	if len(a.active.Peek()) > 0 {
 		a.loadOverview()
 	}
 }
@@ -234,17 +259,17 @@ func (a *App) reloadAll() {
 }
 
 func (a *App) reloadPage() {
-	switch a.page {
+	switch a.page.Peek() {
 	case "ranking":
 		a.loadRanking()
 	case "projects":
 		a.loadProjects()
-		if a.pjSel != "" {
+		if a.pjSel.Peek() != "" {
 			a.loadProjectDetail()
 		}
 	case "sessions":
 		a.loadSessions()
-		if a.sd.key != "" {
+		if a.sd.Peek().key != "" {
 			a.loadSessionDetail()
 		}
 	case "settings":
@@ -254,11 +279,10 @@ func (a *App) reloadPage() {
 
 // goTo switches pages and loads what the new page shows.
 func (a *App) goTo(page string) {
-	if a.page == page {
+	if a.page.Peek() == page {
 		return
 	}
-	a.page = page
-	a.mo.reset()
+	a.page.Set(page)
 	a.reloadPage()
 }
 
@@ -280,6 +304,9 @@ func (a *App) run(j *job, work func(ctx context.Context) func()) {
 		return
 	}
 	j.running = true
+	if j == &a.set.act {
+		a.set.actRunning.Set(true)
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, time.Minute)
 		apply := work(ctx)
@@ -292,6 +319,10 @@ func (a *App) run(j *job, work func(ctx context.Context) func()) {
 			if next := j.pending; next != nil {
 				j.pending = nil
 				a.run(j, next)
+				return
+			}
+			if j == &a.set.act {
+				a.set.actRunning.Set(false)
 			}
 		})
 	}()

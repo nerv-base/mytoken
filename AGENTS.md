@@ -1,7 +1,7 @@
 # AGENTS.md
 
 MyToken!!!!! is a local, read-only spend and plan-quota dashboard for AI coding tools. Go 1.27,
-native UI via MyGo v0.7.1, no cgo. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before
+native UI via MyGo v1.0.0-beta.6, no cgo. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before
 changing the data layer.
 
 ## Commands
@@ -11,6 +11,7 @@ go run .                 # GUI when stdout is not a terminal
 go run . gui             # force the GUI
 go run . summary         # CLI; read-only
 go test ./...            # full suite
+go tool mygo vet         # MyGo 1.0 reactive UI checks + go vet
 GOOS=windows go vet ./...  # portability gate
 gofmt -l .               # must be empty
 GUI_SHOTS=/tmp/shots GUI_SHOTS_LANG=en go test -run TestScreenshots ./internal/gui
@@ -56,7 +57,7 @@ GUI_SHOTS=/tmp/shots GUI_SHOTS_LANG=en go test -run TestScreenshots ./internal/g
 - **Bump the parser version when its output changes.** Implement `ParserVersion()` and
   `SourceSessions`; the setting is `harness.<id>.parser_version`. Rotated-away logs keep history.
 - **Every UI string needs English and Chinese.** Add both to `internal/gui/i18n.go`; no literals.
-- **Animate only while live.** Animations stop when the window is hidden; check `p.After` usage.
+- **Animate only while live.** Animations stop when the window is hidden; check `p.RepaintAfter` usage.
 - **Tests use `t.TempDir()` or `MYTOKEN_HOME`.** They must never open the real user index.
 
 ## Performance budgets
@@ -75,21 +76,21 @@ Real-data copy, ~255K events. Do not regress these; measure before claiming a fi
 
 ## MyGo pitfalls
 
-- `.Ellipsis()` only works with `.SingleLine()` or `.MaxLines()`.
+- `s.Ellipsis(...)` only works with `s.SingleLine(true)` or `s.MaxLines(...)`.
 - `Painter.Line` is axis-aligned only; use a `Path` + `StrokePath` for slanted lines.
-- Absolute children paint above in-flow siblings; layer deliberately.
-- A `Transition` Enter only fires if the parent existed last frame.
-- Views are immediate-mode and rebuilt every frame: keep build cheap, no allocation storms, and
-  load data off the UI thread via the job/`Post` pattern in `internal/gui/app.go`.
-- `AnimateTo`/`Animate` cause rebuilds; `AnimatePose`, `ContentTransition` and `Draw` with
-  `p.Now()` + `p.AnimationFrame()` are paint-only. Prefer paint-only for continuous motion.
-- `ui.Tester` cannot render shaders; screenshot tests cover what it cannot assert.
+- `Painter.Border(r, color, width, radius)` takes width before radius (swapped from v0.7 `Stroke`).
+- Absolute children paint above in-flow siblings; layer deliberately (e.g. `s.ZIndex(-1)` for matched pill thumbs).
+- Views are retained and run once on mount; bind reactive data via `*ui.Signal` / `func() T` / `ui.Show` / `ui.Dynamic` / `ui.For`, and load data off the UI thread via the job/`Post` pattern in `internal/gui/app.go`.
+- Define `s.LightDark(...)` colors once at package level (max 224 distinct pairs); resolve concrete colors via `p.Theme().Resolve(col)` inside `Draw` before mixing.
+- Prefer paint-only transitions (`ui.Animate(&ui.Transition{...})`, `ui.NewAnimated`, or `Draw` with `p.Now()` + `p.RepaintAfter(...)`) and respect `p.ReduceMotion()`.
+- `ui.Tester` cannot render shaders; screenshot tests cover what it cannot assert, and `Untracked()` / `StaticEffects()` / `OwnedWrites()` assert reactive graph health.
 
 ## Pre-commit checklist
 
 ```sh
 gofmt -l .                       # empty
 go vet ./...
+go tool mygo vet
 GOOS=windows go vet ./...
 go test ./...
 ```

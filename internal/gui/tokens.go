@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/nerv-base/mytoken/internal/model"
@@ -56,104 +57,167 @@ type tokenBar struct {
 // tokAllTime reports whether the token card is showing all time, the one range
 // the overview cannot serve. The card and the overview's reload path both ask
 // here, so the table's "0 means all time" is read in one place.
-func (a *App) tokAllTime() bool { return rangeDays[a.tokRange] == 0 }
+func (a *App) tokAllTime() bool { return rangeDays[a.tokRange.Peek()] == 0 }
+
+type tokenKind struct {
+	key string
+	col s.Color
+	of  func(model.Tokens) int64
+}
+
+// tokenBarKinds defines the stacked bar segments bottom to top:
+// input, output+reasoning, cache write, and cache read on top in a softer tint
+// so the foreground layers stay clearly legible.
+var tokenBarKinds = []tokenKind{
+	{"input", colAccent, func(t model.Tokens) int64 { return t.Input }},
+	{"output", colAccent2, func(t model.Tokens) int64 { return t.Output + t.Reasoning }},
+	{"cacheWrite", s.Hex("#D9A54C"), func(t model.Tokens) int64 { return t.CacheWrite }},
+	{"cacheRead", colCacheReadBar, func(t model.Tokens) int64 { return t.CacheRead }},
+}
 
 // tokenUsageCard counts every token, cache reads included: today, this
-// month and the chosen range's sum and daily average, over bars split by
-// kind.
-func (a *App) tokenUsageCard(c *ui.Context, pal palette) {
-	ov := &a.ov
-	el := a.rcard(c, pal, "token-usage", 2, false)
-	rv := a.mo.cur
+// month and the chosen range's sum and daily average, over bars split by kind.
+func (a *App) tokenUsageCard() {
+	el, rv := rcard(2, false)
 	count := func(t model.Tokens) int64 { return t.Total() }
-	el.Children(func() {
-		cardTitle(c, pal, tr("tokenUsage"), func() {
-			if a.pills(c, pal, "tok-range", &a.tokRange, rangeLabels()...) && a.tokAllTime() {
-				a.loadTokenAll()
-			}
-		})
-		// Read after the pills, so the frame a range is picked already draws
-		// the range that was picked.
-		all := a.tokAllTime()
-		n := rangeDays[a.tokRange]
-		if all && a.tokAll.err != "" {
-			errorLine(c, pal, a.tokAll.err)
-		}
-		days := ov.days
+
+	seriesMemo := ui.NewMemoFunc(func() tokenSeries {
+		r := a.tokRange.Get()
+		all := rangeDays[r] == 0
 		if all {
-			days = a.tokAll.days
-		} else if len(days) > n {
+			ta := a.tokAll.Get()
+			if !ta.ready {
+				return tokenSeries{}
+			}
+			return ta.series
+		}
+		days := a.ov.Get().days
+		n := rangeDays[r]
+		if len(days) > n {
 			days = days[len(days)-n:]
 		}
-		// All time arrives folded with its read; the three ranges fold their
-		// handful of days into a reused buffer, so a rebuilt frame allocates
-		// nothing and never walks the whole history.
-		series := a.tokSeries(days)
-		avg := int64(0)
-		if series.active > 0 {
-			avg = series.sum / int64(series.active)
-		}
-		rangeLabel := trf("tokRangeSum", n)
-		if all {
-			rangeLabel = tr("tokAllSum")
-		}
-		tokFmt := func(v float64) string { return fmtTokens(int64(v)) }
-		// All time is read on demand: until it lands, its two figures say so
-		// instead of claiming a zero that would be wrong.
-		sumFmt := tokFmt
-		if all && !a.tokAll.ready {
-			sumFmt = func(float64) string { return tr("loading") }
-		}
-		ui.Row(c).Gap(28).Children(func() {
-			a.statNum(c, pal, "tok-today", tr("today"), float64(count(ov.today.Tokens)), tokFmt)
-			a.statNum(c, pal, "tok-month", tr("thisMonth"), float64(count(ov.month.Tokens)), tokFmt)
-			a.statNum(c, pal, "tok-range-sum", rangeLabel, float64(series.sum), sumFmt)
-			a.statNum(c, pal, "tok-avg", tr("tokAvg"), float64(avg), sumFmt)
-		})
+		res := foldSeries(a.tokScratch, days)
+		a.tokScratch = res.bars
+		// Copy the slice header's backing only when needed; returning res
+		// with nil equality notifies bindings cleanly on signal changes.
+		return res
+	}, nil)
 
-		// Kinds bottom to top, cache reads (usually most of it) on top.
-		type kind struct {
-			key string
-			col ui.Color
-			of  func(model.Tokens) int64
-		}
-		kinds := []kind{
-			{"input", pal.accent, func(t model.Tokens) int64 { return t.Input }},
-			{"output", pal.accent2, func(t model.Tokens) int64 { return t.Output + t.Reasoning }},
-			{"cacheWrite", ui.Hex("#D9A54C"), func(t model.Tokens) int64 { return t.CacheWrite }},
-			{"cacheRead", pal.accent.Mix(pal.card, 0.6), func(t model.Tokens) int64 { return t.CacheRead }},
-		}
-		bars := series.bars
-		everyYear := spansYears(bars)
+	topMemo := ui.NewMemo(func() float64 {
+		bars := seriesMemo.Get().bars
 		peak := int64(0)
 		for _, b := range bars {
 			peak = max(peak, count(b.tokens))
 		}
-		top, step := niceTop(float64(peak))
+		top, _ := niceTop(float64(peak))
+		return top
+	})
 
-		box := ui.Box(c.Key("tok-bars-" + itoa(a.tokRange))).FillWidth().Height(170)
-		target := float32(0)
-		if rv.seen {
-			target = 1
+	el.Children(func() {
+		cardTitle(tr("tokenUsage"), func() {
+			pills("tok-range", a.tokRange, false, func(idx int) {
+				if rangeDays[idx] == 0 {
+					a.loadTokenAll()
+				}
+			}, rangeLabels()...)
+		})
+		errorBanner(func() string {
+			if rangeDays[a.tokRange.Get()] == 0 {
+				return a.tokAll.Get().err
+			}
+			return ""
+		})
+
+		tokFmt := func(v float64) string { return fmtTokens(int64(v)) }
+		sumFmt := func(v float64) string {
+			if rangeDays[a.tokRange.Get()] == 0 && !a.tokAll.Get().ready {
+				return tr("loading")
+			}
+			return fmtTokens(int64(v))
 		}
-		grow := box.AnimateTo("g", target, delayed(ui.Animation{Duration: 900 * time.Millisecond, Ease: easeOut}, rv.delay+150*time.Millisecond))
-		scale := box.AnimateTo("top", float32(top), gentle)
-		px, _, over := box.PointerPosition()
-		line, faint := pal.line, pal.faint
+		ui.Row().Style(s.Gap(28)).Children(func() {
+			statNumStatic(rv, tr("today"), func() float64 {
+				return float64(count(a.ov.Get().today.Tokens))
+			}, tokFmt)
+			statNumStatic(rv, tr("thisMonth"), func() float64 {
+				return float64(count(a.ov.Get().month.Tokens))
+			}, tokFmt)
+			statNum(rv, func() string {
+				n := rangeDays[a.tokRange.Get()]
+				if n == 0 {
+					return tr("tokAllSum")
+				}
+				return trf("tokRangeSum", n)
+			}, func() float64 {
+				return float64(seriesMemo.Get().sum)
+			}, sumFmt)
+			statNumStatic(rv, tr("tokAvg"), func() float64 {
+				sr := seriesMemo.Get()
+				if sr.active > 0 {
+					return float64(sr.sum / int64(sr.active))
+				}
+				return 0
+			}, sumFmt)
+		})
+
+		grow := ui.NewAnimated(0, delayed(ui.Animation{Duration: 900 * time.Millisecond, Ease: easeOut}, rv.delay+150*time.Millisecond))
+		ui.Watch(rv.isSeen, func(seen, _ bool) {
+			if seen {
+				grow.Animate(1, delayed(ui.Animation{Duration: 900 * time.Millisecond, Ease: easeOut}, rv.delay+150*time.Millisecond))
+			}
+		})
+		// Re-sweep bars briskly when the range tab switches.
+		ui.Watch(a.tokRange.Get, func(cur, prev int) {
+			if cur != prev && rv.seen.Peek() {
+				grow.Jump(0)
+				grow.Animate(1, ui.Animation{Duration: 650 * time.Millisecond, Ease: easeOut})
+			}
+		})
+		scale := ui.AnimateTo(func() float32 { return float32(topMemo.Get()) }, gentle)
+		ptrX := ui.NewSignal(float32(-1))
+
+		box := ui.Box().Style(s.Width(s.Fill), s.Height(176)).
+			OnPointerMove(func(x, _ float32) { ptrX.Set(x) }).
+			OnHover(func(in bool) {
+				if !in {
+					ptrX.Set(-1)
+				}
+			})
+		ui.Effect(func() {
+			_ = seriesMemo.Get()
+			_ = grow.Get()
+			_ = scale.Get()
+			_ = ptrX.Get()
+			box.Repaint()
+		})
 		box.Draw(func(p *ui.Painter, r ui.Rect) {
-			ch := r.H - 18
-			left := float32(44)
-			plot := ui.Rect{X: r.X + left, Y: r.Y, W: r.W - left, H: ch}
-			// grid
+			sr := seriesMemo.Peek()
+			bars := sr.bars
+			everyYear := spansYears(bars)
+			peak := int64(0)
+			for _, b := range bars {
+				peak = max(peak, count(b.tokens))
+			}
+			top, step := niceTop(float64(peak))
+			sc := scale.Peek()
+			if sc <= 0 {
+				sc = float32(top)
+			}
+			gr := grow.Peek()
+			px := ptrX.Peek()
+
+			ch := r.H - 20
+			const left = float32(46)
+			plot := ui.Rect{X: r.X + left, Y: r.Y + 4, W: r.W - left, H: ch - 4}
+
+			// Grid lines and Y ticks.
 			for v := 0.0; v <= top+step/2; v += step {
-				y := plot.Y + plot.H*float32(1-v/float64(scale))
+				y := plot.Y + plot.H*float32(1-v/float64(sc))
 				if y < plot.Y-1 {
 					break
 				}
-				p.Fill(ui.Rect{X: plot.X, Y: y, W: plot.W, H: 1}, line.Alpha(0.6), 0)
-				l := fmtTokens(int64(v))
-				w, _ := p.MeasureText(0, ui.Span{Text: l, Size: 10})
-				p.Text(plot.X-8-w, y-6, l, 10, faint)
+				p.Fill(ui.Rect{X: plot.X, Y: y, W: plot.W, H: 1}, colLine.Alpha(0.65), 0)
+				drawTextRight(p, plot.X-8, y-6, fmtTokens(int64(v)), 10, colFaint)
 			}
 			if len(bars) == 0 {
 				return
@@ -161,46 +225,61 @@ func (a *App) tokenUsageCard(c *ui.Context, pal palette) {
 			slot := plot.W / float32(len(bars))
 			bw := max(min(slot*0.62, 22), 2)
 			hover := -1
-			if over && px >= left {
-				hover = min(int((px-left)/slot), len(bars)-1)
+			if px >= left {
+				idx := int((px - left) / slot)
+				if idx >= 0 && idx < len(bars) {
+					hover = idx
+				}
+			}
+			// Subtle vertical highlight column behind hovered bar.
+			if hover >= 0 {
+				hx := plot.X + slot*float32(hover)
+				p.Fill(ui.Rect{X: hx, Y: plot.Y, W: slot, H: plot.H}, colHover, 4)
 			}
 			every := max(len(bars)/6, 1)
+			rad := min(bw/2, 4)
 			for i, b := range bars {
 				x := plot.X + slot*float32(i) + (slot-bw)/2
-				y := plot.Y + plot.H
+				totalH := float32(count(b.tokens)) / sc * plot.H * gr
 				alpha := float32(1)
 				if hover >= 0 && hover != i {
-					alpha = 0.45
+					alpha = 0.42
 				}
-				for _, k := range kinds {
-					v := float32(k.of(b.tokens)) / scale * plot.H * grow
-					if v <= 0 {
-						continue
-					}
-					y -= v
-					p.Fill(ui.Rect{X: x, Y: y, W: bw, H: v}, k.col.Alpha(alpha), min(bw/2, 3))
+				if totalH > 0 {
+					// Clip the whole stacked column to one crisp rounded silhouette.
+					colRect := ui.Rect{X: x, Y: plot.Y + plot.H - totalH, W: bw, H: totalH}
+					p.Clip(colRect, rad, func() {
+						y := plot.Y + plot.H
+						for _, k := range tokenBarKinds {
+							v := float32(k.of(b.tokens)) / sc * plot.H * gr
+							if v <= 0 {
+								continue
+							}
+							y -= v
+							p.Fill(ui.Rect{X: x, Y: y, W: bw, H: v + 0.5}, k.col.Alpha(alpha), 0)
+						}
+					})
 				}
 				if (len(bars)-1-i)%every == 0 {
 					l := tokenBarTick(b, everyYear)
-					w, _ := p.MeasureText(0, ui.Span{Text: l, Size: 10})
-					p.Text(min(max(x+bw/2-w/2, plot.X), plot.X+plot.W-w), plot.Y+plot.H+5, l, 10, faint)
+					drawTextCentered(p, x+bw/2, plot.Y+plot.H+6, plot.X, plot.X+plot.W, l, 10, colFaint)
 				}
 			}
 			if hover >= 0 {
 				b := bars[hover]
 				lines := []string{tokenBarLabel(b, everyYear) + " · " + fmtTokens(count(b.tokens))}
-				for i := len(kinds) - 1; i >= 0; i-- {
-					lines = append(lines, tr(kinds[i].key)+"  "+fmtTokens(kinds[i].of(b.tokens)))
+				for i := len(tokenBarKinds) - 1; i >= 0; i-- {
+					lines = append(lines, tr(tokenBarKinds[i].key)+"  "+fmtTokens(tokenBarKinds[i].of(b.tokens)))
 				}
 				x := plot.X + slot*float32(hover) + slot/2
-				tooltip(p, pal, x, r.Y+8, r, lines, 1)
+				tooltip(p, x, r.Y+8, r, lines, 1)
 			}
 		})
-		ui.Row(c).Gap(16).Wrap().Children(func() {
-			for _, k := range kinds {
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Box(c).Size(8, 8).Radius(2).Background(k.col)
-					caption(c, pal, tr(k.key)).FontSize(11.5)
+		ui.Row().Style(s.Gap(16), s.Wrap(true)).Children(func() {
+			for _, k := range tokenBarKinds {
+				ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+					ui.Box().Style(s.Width(8), s.Height(8), s.Radius(2.5), s.Background(k.col))
+					caption(tr(k.key)).Style(s.FontSize(11.5))
 				})
 			}
 		})
@@ -208,19 +287,18 @@ func (a *App) tokenUsageCard(c *ui.Context, pal palette) {
 }
 
 // tokSeries is the series the card draws for days. All time comes folded from
-// its read; the three ranges fold their handful of days into a buffer that
-// outlives the frame, because the view is rebuilt every frame.
+// its read; the three ranges fold their handful of days into a reused buffer.
 func (a *App) tokSeries(days []dayCost) tokenSeries {
 	if a.tokAllTime() {
-		if !a.tokAll.ready {
-			// The read is in flight: there is nothing to fold yet.
+		ta := a.tokAll.Peek()
+		if !ta.ready {
 			return tokenSeries{}
 		}
-		return a.tokAll.series
+		return ta.series
 	}
-	s := foldSeries(a.tokScratch, days)
-	a.tokScratch = s.bars
-	return s
+	sr := foldSeries(a.tokScratch, days)
+	a.tokScratch = sr.bars
+	return sr
 }
 
 // loadTokenAll reads the token card's whole history. The overview itself
@@ -237,15 +315,15 @@ func (a *App) loadTokenAll() {
 		for i, p := range pts {
 			days[i] = dayCost{day: p.Day, cost: p.CostUSD, tokens: p.Tokens}
 		}
-		series := foldSeries(nil, days)
+		sr := foldSeries(nil, days)
 		return func() {
 			if err != nil {
-				// Keep whatever was read last: the error line says it is stale,
-				// and ready stays false so the figures do not claim a zero.
-				a.tokAll.err = err.Error()
+				cur := a.tokAll.Peek()
+				cur.err = err.Error()
+				a.tokAll.Set(cur)
 				return
 			}
-			a.tokAll = tokenAll{ready: true, days: days, series: series}
+			a.tokAll.Set(tokenAll{ready: true, days: days, series: sr})
 		}
 	})
 }
@@ -257,14 +335,14 @@ func tokenBars(days []dayCost) []tokenBar { return foldSeries(nil, days).bars }
 // while the range is short, then whole weeks, then calendar months, so an
 // all-time history stays readable instead of collapsing into a smear. It sums
 // the range in the same pass and writes the bars into buf, which lets the card
-// reuse one buffer frame after frame. No tokens are lost to the folding.
+// reuse one buffer. No tokens are lost to the folding.
 func foldSeries(buf []tokenBar, days []dayCost) tokenSeries {
-	s := tokenSeries{}
+	sr := tokenSeries{}
 	for _, d := range days {
 		v := d.tokens.Total()
-		s.sum += v
+		sr.sum += v
 		if v > 0 {
-			s.active++
+			sr.active++
 		}
 	}
 	buf = buf[:0]
@@ -291,8 +369,7 @@ func foldSeries(buf []tokenBar, days []dayCost) tokenSeries {
 		}
 		slices.Reverse(buf)
 	default:
-		// Calendar months, so a bar reads as "March" however sparse the month
-		// was.
+		// Calendar months, so a bar reads as "March" however sparse the month was.
 		for _, d := range days {
 			if n := len(buf); n > 0 && monthStart(buf[n-1].start).Equal(monthStart(d.day)) {
 				buf[n-1].end = d.day
@@ -302,8 +379,8 @@ func foldSeries(buf []tokenBar, days []dayCost) tokenSeries {
 			buf = append(buf, tokenBar{start: d.day, end: d.day, tokens: d.tokens, unit: monthBar})
 		}
 	}
-	s.bars = buf
-	return s
+	sr.bars = buf
+	return sr
 }
 
 // spansYears reports whether the bars cross a calendar year, where a bare

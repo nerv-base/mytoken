@@ -34,7 +34,7 @@ import (
 	// MyGo's own texts (menus, dialogs, the update window) in Chinese.
 	_ "github.com/egoist/mygo/locales/zh-Hans"
 	"github.com/egoist/mygo/plugins/updater"
-	"github.com/egoist/mygo/plugins/updater/native"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/nerv-base/mytoken/internal/app"
@@ -118,7 +118,7 @@ func main() {
 	// Checks github.com for a new version once a day; builds that cannot
 	// replace themselves, such as development builds and the Debian
 	// package, never check.
-	mygo.Use(native.Plugin)
+	mygo.Use(updater.Plugin)
 
 	open := app.Open
 	if demoBuild {
@@ -163,8 +163,9 @@ func main() {
 	}
 	setLangFromSystem()
 
-	// Both windows draw the same App; a change redraws both. Updates go
-	// through the panel, which outlives the main window.
+	// Both windows share App's signals; updates run as a handler on the main
+	// thread through the panel (which outlives the main window), waking every
+	// subscribed view across both windows.
 	post := func(fn func()) {
 		w := panel
 		if w == nil {
@@ -173,15 +174,10 @@ func main() {
 		if w == nil {
 			return
 		}
-		w.Update(func() {
-			fn()
-			// On the main thread, where main is opened and closed.
-			if main != nil && main != w {
-				main.Update(func() {})
-			}
-		})
+		w.Update(fn)
 	}
 	var tray *mygo.Tray
+	var rebuildTrayMenu func()
 	deps := guiDeps(a)
 	deps.Post = post
 	deps.OpenMain = func() { mygo.RunOnMain(openMain) }
@@ -204,7 +200,12 @@ func main() {
 		return path, err == nil && path != ""
 	}
 	deps.Login = login{}
-	deps.SetLocale = setAppLocale
+	deps.SetLocale = func(l string) {
+		setAppLocale(l)
+		if rebuildTrayMenu != nil {
+			rebuildTrayMenu()
+		}
+	}
 	deps.Updates = updates{enabled: mygo.Updater.Enabled()}
 	deps.SetTrayTitle = func(title string) {
 		if tray != nil {
@@ -290,7 +291,10 @@ func main() {
 		ready = true
 		ui2.Start()
 
-		menu := trayMenu(openMain, func() { logErr("rescan", a.Rescan(context.Background())) }, deps.Updates.Enabled())
+		buildMenu := func() *mygo.Menu {
+			return trayMenu(openMain, func() { logErr("rescan", a.Rescan(context.Background())) }, deps.Updates.Enabled())
+		}
+		menu := buildMenu()
 		opts := mygo.TrayOptions{Icon: trayIcon(), IconIsTemplate: true, ToolTip: "MyToken!!!!!"}
 		if runtime.GOOS != "darwin" {
 			// Windows shows the menu on a right click and keeps the left
@@ -305,6 +309,12 @@ func main() {
 			trayless = true
 			openMain()
 			return
+		}
+		rebuildTrayMenu = func() {
+			menu = buildMenu()
+			if runtime.GOOS != "darwin" && tray != nil {
+				tray.SetMenu(menu)
+			}
 		}
 		mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 		tray.OnClick(func() {
@@ -473,25 +483,21 @@ func showStartupFailure(cause error) {
 // startupFailureView draws the fatal-startup window. reveal and quit are the
 // button actions, kept out of the drawing code so the view stays a function of
 // the message alone.
-func startupFailureView(f app.StartupFailure, reveal, quit func()) func(*ui.Context) {
-	return func(c *ui.Context) {
-		ui.Column(c).Fill().Padding(26).Gap(12).Children(func() {
-			ui.Text(c, f.Title).FontSize(20).Bold()
-			ui.Text(c, f.Summary).FontSize(13).Wrap()
-			ui.Text(c, f.DatabaseLabel).FontSize(11.5).Bold()
-			ui.Text(c, f.Database).FontSize(12).Wrap().Selectable()
-			ui.Text(c, f.ErrorLabel).FontSize(11.5).Bold()
-			ui.Scroll(c).Grow(1).Children(func() {
-				ui.Text(c, f.Error).FontSize(11.5).Wrap().Selectable()
+func startupFailureView(f app.StartupFailure, reveal, quit func()) func() {
+	return func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(26), s.Gap(12)).Children(func() {
+			ui.Text(f.Title).Style(s.FontSize(20), s.FontWeight(s.Bold))
+			ui.Text(f.Summary).Style(s.FontSize(13))
+			ui.Text(f.DatabaseLabel).Style(s.FontSize(11.5), s.FontWeight(s.Bold))
+			ui.Text(f.Database).Selectable().Style(s.FontSize(12))
+			ui.Text(f.ErrorLabel).Style(s.FontSize(11.5), s.FontWeight(s.Bold))
+			ui.ScrollView().Style(s.Grow(1), s.Basis(0), s.Width(s.Fill)).Children(func() {
+				ui.Text(f.Error).Selectable().Style(s.FontSize(11.5))
 			})
-			ui.Text(c, f.Guidance).FontSize(12).Wrap()
-			ui.Row(c).Gap(10).Children(func() {
-				if ui.PrimaryButton(c, f.RevealLabel).Clicked() {
-					reveal()
-				}
-				if ui.Button(c, f.QuitLabel).Clicked() {
-					quit()
-				}
+			ui.Text(f.Guidance).Style(s.FontSize(12))
+			ui.Row().Style(s.Gap(10)).Children(func() {
+				ui.PrimaryButton(f.RevealLabel).OnClick(reveal)
+				ui.Button(f.QuitLabel).OnClick(quit)
 			})
 		})
 	}

@@ -4,6 +4,7 @@ import (
 	"math"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -12,10 +13,10 @@ import (
 // deckState is the running-sessions deck: one session in front, the rest
 // stacked behind it.
 type deckState struct {
-	front string // the session in front, by sessionKey
-	dir   int    // which way the last switch went: 1 forward, -1 back
-	hover bool   // the pointer rests on the deck: hold it still
-	armed bool   // an advance is scheduled
+	front *ui.Signal[string] // the session in front, by sessionKey
+	dir   int                // which way the last switch went: 1 forward, -1 back
+	hover bool               // the pointer rests on the deck: hold it still
+	armed bool               // an advance is scheduled
 }
 
 // deckEvery is how long a session stays in front before the next comes.
@@ -24,73 +25,107 @@ const deckEvery = 6 * time.Second
 // deckPeek is how far each card behind shows under the one before.
 const deckPeek = 9
 
+var (
+	pagerArrowStyle = s.Of(
+		s.Width(22), s.Height(22), s.Radius(11), s.Cursor(s.CursorPointer),
+		s.Align(s.Center), s.Justify(s.Center),
+		s.Background(s.Transparent),
+		s.Hover(s.Background(colWell)),
+		s.Pressed(s.Scale(0.92)),
+		ui.Animate(&ui.Transition{Animation: quick, Colors: true, Pose: true}),
+	)
+	deckFrontStyle = s.Of(
+		s.Width(s.Fill), s.Grow(1), s.Radius(14),
+		s.Background(colDeckFront), s.BorderWidth(1), s.BorderColor(colCardBorder),
+		s.Padding(14, 16, 14, 16), s.Gap(12), s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(colDeckFrontHover), s.BorderColor(colCardBorderHover)),
+		ui.Animate(&ui.Transition{Animation: gentle, Colors: true, Pose: true, Opacity: true}),
+	)
+	orbWrapStyle = s.Of(
+		s.Width(84), s.Height(84), s.NoShrink(true),
+		s.GroupHover(s.Scale(1.06)),
+		ui.Animate(&ui.Transition{Animation: bouncy, Pose: true}),
+	)
+)
+
 // liveCard shows what is running now as a deck of cards, one session per
 // card, in the same quiet card as the rest of the page. The front card
 // rises into place as cards do when the page opens; the deck turns by
 // itself, or by its dots and arrows, and holds still under the pointer.
-//
-// It shows money and requests, which every log records, and output speed
-// where a log timed its own token stream (DSH); elsewhere that number is an
-// estimate from the gaps between requests and it is labelled as one.
-func (a *App) liveCard(c *ui.Context, pal palette) {
-	act := a.ov.active
-	live := len(act) > 0
-	reduce := c.Preferences().ReduceMotion
-	var perHour float64
-	for _, s := range act {
-		perHour += s.perHour
-	}
-	idx := a.deckIndex()
-	el := a.rcard(c, pal, "live", 1, false).Grow(1).Basis(0).MinWidth(0).Gap(14)
-	el.Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, tr("activeNow")).FontSize(14).FontWeight(650).TextColor(pal.ink)
-			if live {
-				liveDot(c, pal)
-				ui.Text(c.Key("n"), trf("sessionsLive", len(act))+" · "+trf("perHour", fmtUSD(perHour))).
-					FontSize(12.5).TextColor(pal.muted).FontFeatures("tnum").SingleLine().Shrink(1).MinWidth(0).
-					ContentTransition(ui.ContentTransition{})
-			}
-			ui.Spacer(c)
-			if len(act) > 1 {
-				a.deckPager(c, pal, len(act), idx)
-			}
-		})
-		if !live {
-			idleBody(c, pal)
-			return
+func (a *App) liveCard() {
+	c := ui.Current()
+	el, rv := rcard(1, false)
+	el.Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(14))
+
+	// Auto-advance the deck while more than one session is active.
+	ui.Effect(func() {
+		act := a.active.Get()
+		reduce := c.Preferences().ReduceMotion
+		if len(act) > 1 && !reduce {
+			a.armDeck()
 		}
-		a.deckView(c, pal, idx, !reduce)
 	})
-	if len(act) > 1 && !reduce {
-		a.armDeck()
-	}
+
+	idxMemo := ui.NewMemo(func() int {
+		act := a.active.Get()
+		front := a.deck.front.Get()
+		for i, ac := range act {
+			if sessionKey(ac.row.Harness, ac.row.SessionID) == front {
+				return i
+			}
+		}
+		return 0
+	})
+
+	el.Children(func() {
+		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.Text(tr("activeNow")).Style(cardTitleStyle)
+			ui.Show(func() bool { return len(a.active.Get()) > 0 }, func() {
+				liveDot()
+				ui.Text(func() string {
+					act := a.active.Get()
+					var perHour float64
+					for _, ac := range act {
+						perHour += ac.perHour
+					}
+					return trf("sessionsLive", len(act)) + " · " + trf("perHour", fmtMoney(curSig.Get(), perHour))
+				}).Style(s.FontSize(12.5), s.TextColor(colMuted), tabularStyle, s.SingleLine(true), s.Shrink(1), s.MinWidth(0)).
+					ContentTransition(ui.ContentTransition{})
+			})
+			ui.Spacer()
+			ui.Show(func() bool { return len(a.active.Get()) > 1 }, func() {
+				a.deckPager(idxMemo)
+			})
+		})
+		ui.Show(func() bool { return len(a.active.Get()) > 0 }, func() {
+			a.deckView(rv, idxMemo)
+		}, func() {
+			idleBody()
+		})
+	})
 }
 
-// deckIndex is the front session's place among the running ones; a front
-// session that stopped gives way to the first.
+// deckIndex returns the current front session's index in active.
 func (a *App) deckIndex() int {
-	act := a.ov.active
-	for i, s := range act {
-		if sessionKey(s.row.Harness, s.row.SessionID) == a.deck.front {
+	act := a.active.Peek()
+	front := a.deck.front.Peek()
+	for i, ac := range act {
+		if sessionKey(ac.row.Harness, ac.row.SessionID) == front {
 			return i
 		}
-	}
-	if len(act) > 0 {
-		a.deck.front = sessionKey(act[0].row.Harness, act[0].row.SessionID)
 	}
 	return 0
 }
 
 // deckGo brings the i-th running session to the front.
 func (a *App) deckGo(i, dir int) {
-	act := a.ov.active
+	act := a.active.Peek()
 	if len(act) == 0 {
 		return
 	}
 	i = ((i % len(act)) + len(act)) % len(act)
-	a.deck.front = sessionKey(act[i].row.Harness, act[i].row.SessionID)
 	a.deck.dir = dir
+	a.deck.front.Set(sessionKey(act[i].row.Harness, act[i].row.SessionID))
 }
 
 // armDeck schedules the next turn of the deck.
@@ -102,7 +137,7 @@ func (a *App) armDeck() {
 	time.AfterFunc(deckEvery, func() {
 		a.d.Post(func() {
 			a.deck.armed = false
-			if a.stopped || a.page != "overview" || a.deck.hover || len(a.ov.active) < 2 {
+			if a.stopped || a.page.Peek() != "overview" || a.deck.hover || len(a.active.Peek()) < 2 {
 				return
 			}
 			a.deckGo(a.deckIndex()+1, 1)
@@ -111,193 +146,290 @@ func (a *App) armDeck() {
 }
 
 // deckPager is the deck's arrows and one dot per session, the front's long.
-func (a *App) deckPager(c *ui.Context, pal palette, n, idx int) {
-	arrow := func(key string, dir int) {
-		b := ui.Box(c.Key(key)).Size(22, 22).Radius(11).Cursor(ui.CursorPointer).AlignItems(ui.Center).Justify(ui.Center)
-		bg := pal.well.Alpha(0)
-		if b.Hovered() {
-			bg = pal.well
-		}
-		b.Background(b.AnimateColor("bg", bg, quick))
-		press(b)
-		b.Children(func() {
-			ic := ui.Icon(c, icChevron).FontSize(12).TextColor(pal.muted)
+func (a *App) deckPager(idxMemo *ui.Memo[int]) {
+	arrow := func(dir int) {
+		ui.Box().Style(pagerArrowStyle).OnClick(func() {
+			a.deckGo(idxMemo.Peek()+dir, dir)
+		}).Children(func() {
+			ic := ui.Icon(icChevron).Style(s.FontSize(12), s.TextColor(colMuted))
 			if dir < 0 {
-				ic.Transform(ui.Rotation(180))
+				ic.Style(s.Rotate(180))
 			}
 		})
-		if b.Clicked() {
-			a.deckGo(idx+dir, dir)
-		}
 	}
-	ui.Row(c.Key("pager")).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-		arrow("prev", -1)
-		ui.Row(c).Gap(4).AlignItems(ui.Center).Padding(0, 2).Children(func() {
-			for i := range n {
-				on := i == idx
-				d := ui.Box(c.Key("dot" + itoa(i))).Height(6).Radius(3).Cursor(ui.CursorPointer)
-				w := d.AnimateTo("w", map[bool]float32{false: 6, true: 18}[on], snappy)
-				col := pal.faint.Alpha(0.6)
-				if on {
-					col = pal.accent
+	ui.Row().Style(s.Gap(4), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+		arrow(-1)
+		ui.Row().Style(s.Gap(4), s.Align(s.Center), s.Padding(0, 2)).Children(func() {
+			ui.DynamicOn(func() int { return len(a.active.Get()) }, func(n int) {
+				for i := range n {
+					dotIdx := i
+					on := func() bool { return idxMemo.Get() == dotIdx }
+					ui.Box().Style(
+						s.Height(6), s.Radius(3), s.Cursor(s.CursorPointer),
+						s.Width(6), s.Background(colFaint.Alpha(0.6)),
+						s.When(on, s.Width(18), s.Background(colAccent)),
+						ui.Animate(&ui.Transition{Animation: snappy, Size: true, Colors: true}),
+					).OnClick(func() {
+						cur := idxMemo.Peek()
+						if dotIdx != cur {
+							dir := 1
+							if dotIdx < cur {
+								dir = -1
+							}
+							a.deckGo(dotIdx, dir)
+						}
+					})
 				}
-				d.Width(w).Background(d.AnimateColor("c", col, quick))
-				if d.Clicked() && !on {
-					dir := 1
-					if i < idx {
-						dir = -1
-					}
-					a.deckGo(i, dir)
-				}
-			}
+			})
 		})
-		arrow("next", 1)
+		arrow(1)
 	})
 }
 
-// deck stacks the running sessions: the front one whole, up to two more
+// deckView stacks the running sessions: the front one whole, up to two more
 // peeking under it.
-func (a *App) deckView(c *ui.Context, pal palette, idx int, moving bool) {
-	act := a.ov.active
-	behind := min(len(act)-1, 2)
-	// Opaque, as the quota tiles look, so the cards behind stay behind.
-	front := pal.card.Mix(pal.ink, 0.025)
-	// The cards behind are painted under the front one, which stays in the
-	// flow so that the one leaving can lift away over the deck.
-	peek := deckPeek * float32(behind)
-	box := ui.Column(c.Key("deck")).FillWidth().Grow(1).Padding(0, 0, peek, 0)
-	a.deck.hover = box.Hovered()
-	shown := box.AnimateTo("behind", float32(behind), gentle)
-	dark, card0, line := pal.dark, pal.card, pal.line
+func (a *App) deckView(rv reveal, idxMemo *ui.Memo[int]) {
+	behindFn := func() float32 {
+		return float32(min(max(len(a.active.Get())-1, 0), 2))
+	}
+	shown := ui.AnimateTo(behindFn, gentle)
+	box := ui.Column().Style(
+		s.Width(s.Fill), s.Grow(1),
+		s.Padding(func() s.Edges {
+			peek := deckPeek * float32(min(max(len(a.active.Get())-1, 0), 2))
+			return s.Pad(0, 0, peek, 0)
+		}),
+	).OnHover(func(in bool) {
+		a.deck.hover = in
+	})
+	ui.Effect(func() {
+		_ = shown.Get()
+		_ = a.active.Get()
+		box.Repaint()
+	})
 	box.Draw(func(p *ui.Painter, r ui.Rect) {
+		sh := shown.Peek()
+		t := p.Theme()
+		frontCol := t.Resolve(colDeckFront)
+		card0 := t.Resolve(colCard)
+		lineCol := t.Resolve(colLine)
+		peek := deckPeek * float32(min(max(len(a.active.Peek())-1, 0), 2))
 		for k := 2; k >= 1; k-- {
-			o := clamp01(float64(shown) - float64(k-1))
+			o := clamp01(float64(sh) - float64(k-1))
 			if o <= 0 {
 				continue
 			}
 			kf := float32(k)
-			back, edge := front.Mix(card0, 0.35*kf), line.Alpha(float32(o)*(1-0.3*kf))
-			_ = dark
+			back := frontCol.Mix(card0, 0.35*kf)
+			edge := lineCol.Alpha(float32(o) * (1 - 0.25*kf))
 			rr := ui.Rect{X: r.X + 14*kf, Y: r.Y + deckPeek*kf*float32(o), W: r.W - 28*kf, H: r.H - peek}
 			p.Fill(ui.Rect{X: rr.X - 1, Y: rr.Y - 1, W: rr.W + 2, H: rr.H + 2}, edge, 15)
 			p.Fill(rr, back.Alpha(float32(o)), 14)
 		}
 	})
+	frontKey := func() string {
+		act := a.active.Get()
+		if len(act) == 0 {
+			return ""
+		}
+		i := idxMemo.Get()
+		if i < 0 || i >= len(act) {
+			i = 0
+		}
+		return sessionKey(act[i].row.Harness, act[i].row.SessionID)
+	}
 	box.Children(func() {
-		s := act[idx]
-		key := sessionKey(s.row.Harness, s.row.SessionID)
-		dir := float32(a.deck.dir)
-		if dir == 0 {
-			dir = 1
-		}
-		card := ui.Column(c.Key("front-"+key)).FillWidth().Grow(1).
-			Radius(14).Border(1, pal.line).Padding(14, 16, 12, 16).Gap(12).Cursor(ui.CursorPointer).
-			Transition(ui.ElementTransition{
-				Animation: &gentle,
-				// The next card comes up off the deck as cards rise into a
-				// page, over the one it replaces (two faces crossfading read
-				// as a blur).
-				Enter: &ui.Motion{Y: 30 * dir, Scale: 0.96, Opacity: 0.45},
+		ui.DynamicOn(frontKey, func(key string) {
+			if key == "" {
+				return
+			}
+			dir := float32(a.deck.dir)
+			if dir == 0 {
+				dir = 1
+			}
+			sessionByKey := func() (activeSession, bool) {
+				for _, ac := range a.active.Get() {
+					if sessionKey(ac.row.Harness, ac.row.SessionID) == key {
+						return ac, true
+					}
+				}
+				return activeSession{}, false
+			}
+			initial, ok := ui.Untrack(func() activeSession {
+				for _, ac := range a.active.Peek() {
+					if sessionKey(ac.row.Harness, ac.row.SessionID) == key {
+						return ac
+					}
+				}
+				return activeSession{}
+			}), true
+			if initial.row.SessionID == "" {
+				ok = false
+			}
+			if !ok {
+				return
+			}
+			ui.Column().Group().Style(
+				deckFrontStyle,
+				s.Enter(s.Y(26*dir), s.Scale(0.96), s.Opacity(0.45)),
+			).OnClick(func() {
+				for _, ac := range a.active.Peek() {
+					if sessionKey(ac.row.Harness, ac.row.SessionID) == key {
+						a.showSession(ac.row)
+						return
+					}
+				}
+			}).Children(func() {
+				a.deckFront(rv, key, initial, sessionByKey)
 			})
-		bg := front
-		if card.Hovered() {
-			bg = front.Mix(pal.ink, 0.03)
-		}
-		card.Background(card.AnimateColor("bg", bg, quick))
-		hov := card.Hovered()
-		card.Children(func() { a.deckFront(c, pal, s, moving, hov) })
-		if card.Clicked() {
-			a.showSession(s.row)
-		}
+		})
 	})
 }
 
 // deckFront is one running session: its orb of light, breathing faster the
 // busier the session; what and where; what it costs; and its requests of
-// the last minutes as beats drifting left. Pointing at the card lifts the
-// orb a little (motion.dev's whileHover).
-func (a *App) deckFront(c *ui.Context, pal palette, s activeSession, moving, hovered bool) {
-	key := sessionKey(s.row.Harness, s.row.SessionID)
-	ui.Row(c).Gap(18).AlignItems(ui.Center).Children(func() {
-		orb := ui.Box(c.Key("orb")).Size(84, 84).Shrink(0)
-		// Liveliness is the session's requests in the last ten minutes.
-		e := orb.AnimateTo("e", float32(min(float64(s.requests)/30, 1)), gentle)
-		orb.AnimatePose(ui.Pose{Scale: map[bool]float32{false: 1, true: 1.06}[hovered]}, bouncy)
-		orb.Draw(func(p *ui.Painter, r ui.Rect) { drawOrb(p, r, e, moving, pal) })
-		ui.Column(c).Gap(12).Grow(1).Basis(0).MinWidth(0).Children(func() {
-			ui.Column(c).Gap(3).Children(func() {
-				ui.Row(c).Gap(7).AlignItems(ui.Center).MinWidth(0).Children(func() {
-					toolBadge(c, s.row.Harness, 18)
-					ui.Text(c, sessionTitle(s.row)).FontSize(14.5).FontWeight(650).TextColor(pal.ink).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+// the last minutes as beats drifting left.
+func (a *App) deckFront(rv reveal, key string, initial activeSession, live func() (activeSession, bool)) {
+	energy := ui.AnimateTo(func() float32 {
+		ac, ok := live()
+		if !ok {
+			return 0
+		}
+		return float32(min(float64(ac.requests)/30, 1))
+	}, gentle)
+
+	ui.Row().Style(s.Gap(18), s.Align(s.Center)).Children(func() {
+		orb := ui.Box().Style(orbWrapStyle)
+		ui.Effect(func() {
+			_ = energy.Get()
+			orb.Repaint()
+		})
+		orb.Draw(func(p *ui.Painter, r ui.Rect) {
+			drawOrb(p, r, energy.Peek(), !p.ReduceMotion())
+		})
+		ui.Column().Style(s.Gap(12), s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+			ui.Column().Style(s.Gap(3)).Children(func() {
+				ui.Row().Style(s.Gap(7), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+					toolBadge(initial.row.Harness, 18)
+					ui.Text(func() string {
+						if ac, ok := live(); ok {
+							return sessionTitle(ac.row)
+						}
+						return sessionTitle(initial.row)
+					}).Style(s.FontSize(14.5), s.FontWeight(s.Weight(650)), s.TextColor(colInk), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
 				})
-				sub := s.model
-				if p := projectName(s.row.Project); p != "" {
-					sub = p + " · " + sub
-				}
-				sub += " · " + fmtAgo(a.now(), s.last)
-				ui.Text(c, sub).FontSize(12).TextColor(pal.muted).SingleLine().Ellipsis("…")
+				ui.Text(func() string {
+					ac, ok := live()
+					if !ok {
+						ac = initial
+					}
+					sub := ac.model
+					if p := projectName(ac.row.Project); p != "" {
+						sub = p + " · " + sub
+					}
+					return sub + " · " + fmtAgo(a.now(), ac.last)
+				}).Style(s.FontSize(12), s.TextColor(colMuted), s.SingleLine(true), s.Ellipsis("…"))
 			})
-			// What it cost and how fast it writes, then the pace in one
-			// quiet line.
-			ui.Column(c).Gap(4).Children(func() {
-				ui.Row(c).Gap(22).AlignItems(ui.End).Children(func() {
-					ui.Row(c).Gap(8).AlignItems(ui.End).Children(func() {
-						a.num(c, "cost-"+key, s.row.CostUSD, fmtUSD, func(e ui.Element) ui.Element {
-							return e.Font(display).FontSize(24).FontWeight(700).TextColor(pal.ink).FontFeatures("tnum").LetterSpacing(-0.4).NoWrap()
-						})
-						ui.Text(c, tr("thisSession")).FontSize(12).TextColor(pal.muted).NoWrap().Padding(0, 0, 4, 0)
+			// What it cost and how fast it writes, then the pace in one quiet line.
+			ui.Column().Style(s.Gap(4)).Children(func() {
+				ui.Row().Style(s.Gap(22), s.Align(s.End)).Children(func() {
+					ui.Row().Style(s.Gap(8), s.Align(s.End)).Children(func() {
+						countNum(rv, func() float64 {
+							if ac, ok := live(); ok {
+								return ac.row.CostUSD
+							}
+							return initial.row.CostUSD
+						}, func(v float64) string {
+							return fmtMoney(curSig.Get(), v)
+						}, s.Of(
+							s.Font(display), s.FontSize(24), s.FontWeight(s.Bold), s.TextColor(colInk),
+							tabularStyle, s.LetterSpacing(-0.4), s.NoWrap(true),
+						))
+						ui.Text(tr("thisSession")).Style(s.FontSize(12), s.TextColor(colMuted), s.NoWrap(true), s.Padding(0, 0, 4, 0))
 					})
-					// Output speed: the log's own decode window when it timed
-					// one, the gaps between requests otherwise.
-					ui.Row(c).Gap(6).AlignItems(ui.End).Children(func() {
-						v := "—"
-						if s.rate > 0 {
-							v = fmtTokens(int64(math.Round(s.rate)))
-						}
-						unit := "tpsUnit"
-						if s.measured {
-							unit = "tpsMeasured"
-						}
-						ui.Text(c.Key("tps"), v).Font(display).FontSize(24).FontWeight(700).TextColor(pal.ink).FontFeatures("tnum").LetterSpacing(-0.4).NoWrap().
-							ContentTransition(ui.ContentTransition{Numeric: true})
-						ui.Text(c, tr(unit)).FontSize(12).TextColor(pal.muted).NoWrap().Padding(0, 0, 4, 0)
+					ui.Row().Style(s.Gap(6), s.Align(s.End)).Children(func() {
+						ui.Text(func() string {
+							ac, ok := live()
+							if !ok {
+								ac = initial
+							}
+							if ac.rate > 0 {
+								return fmtTokens(int64(math.Round(ac.rate)))
+							}
+							return "—"
+						}).Style(
+							s.Font(display), s.FontSize(24), s.FontWeight(s.Bold), s.TextColor(colInk),
+							tabularStyle, s.LetterSpacing(-0.4), s.NoWrap(true),
+						).ContentTransition(ui.ContentTransition{Numeric: true})
+						ui.Text(func() string {
+							ac, ok := live()
+							if !ok {
+								ac = initial
+							}
+							if ac.measured {
+								return tr("tpsMeasured")
+							}
+							return tr("tpsUnit")
+						}).Style(s.FontSize(12), s.TextColor(colMuted), s.NoWrap(true), s.Padding(0, 0, 4, 0))
 					})
 				})
-				ui.Text(c.Key("pace"), trf("perHour", fmtUSD(s.perHour))+"  ·  "+tr("hitRate")+" "+fmtPct(s.hit)+"  ·  "+trn("reqIn10m", s.requests)).
-					FontSize(12).TextColor(pal.muted).FontFeatures("tnum").SingleLine().Ellipsis("…").
+				ui.Text(func() string {
+					ac, ok := live()
+					if !ok {
+						ac = initial
+					}
+					return trf("perHour", fmtMoney(curSig.Get(), ac.perHour)) + "  ·  " + tr("hitRate") + " " + fmtPct(ac.hit) + "  ·  " + trn("reqIn10m", ac.requests)
+				}).Style(s.FontSize(12), s.TextColor(colMuted), tabularStyle, s.SingleLine(true), s.Ellipsis("…")).
 					ContentTransition(ui.ContentTransition{Numeric: true})
 			})
 		})
 	})
-	beats(c, pal, s, a.now(), moving)
+	a.beats(key, initial)
 }
 
 // beats is the session's requests over the running window, one tick each,
-// as tall as what it cost; they drift left as time passes and the newest
-// glows.
-func beats(c *ui.Context, pal palette, s activeSession, now time.Time, moving bool) {
+// as tall as what it cost; they drift left as time passes and the newest glows.
+func (a *App) beats(key string, initial activeSession) {
 	// The orb's own light: periwinkle into violet, the newest in rose.
-	from, to, newest := ui.Hex("#8C9EFF"), ui.Hex("#B97CF0"), ui.Hex("#E58AD6")
-	faint, line := pal.faint, pal.line
-	peak := 0.0
-	for _, b := range s.pulses {
-		peak = max(peak, b.cost)
-	}
-	box := ui.Box(c.Key("beats")).FillWidth().Height(44)
-	in := box.AnimateTo("in", 1, ui.Animation{Duration: 700 * time.Millisecond, Ease: easeOut})
-	built := time.Now()
+	from, to, newest := s.Hex("#8C9EFF"), s.Hex("#B97CF0"), s.Hex("#E58AD6")
+	in := ui.NewAnimated(0, ui.Animation{Duration: 700 * time.Millisecond, Ease: easeOut})
+	in.Set(1)
+	built := a.now()
+	builtWall := time.Now()
+
+	box := ui.Box().Style(s.Width(s.Fill), s.Height(48))
+	ui.Effect(func() {
+		_ = in.Get()
+		_ = a.active.Get()
+		box.Repaint()
+	})
+	leftLabel := trf("minutesAgo", int(activeWindow/time.Minute))
+	rightLabel := tr("now")
+
 	box.Draw(func(p *ui.Painter, r ui.Rect) {
-		// Drift with the frame clock from the moment the view was built.
-		t := now
-		if d := p.Now().Sub(built); moving && d > 0 && d < 10*time.Minute {
-			t = now.Add(d)
+		ac := initial
+		for _, cur := range a.active.Peek() {
+			if sessionKey(cur.row.Harness, cur.row.SessionID) == key {
+				ac = cur
+				break
+			}
 		}
-		const label = 13
-		h := r.H - label
+		moving := !p.ReduceMotion()
+		t := a.now()
+		if d := p.Now().Sub(builtWall); moving && d > 0 && d < 10*time.Minute && built.Equal(t) {
+			t = t.Add(d)
+		}
+		const labelH = 15
+		h := r.H - labelH
 		base := r.Y + h
-		p.Fill(ui.Rect{X: r.X, Y: base, W: r.W, H: 1}, line, 0)
+		p.Fill(ui.Rect{X: r.X, Y: base, W: r.W, H: 1}, colLine, 0)
+		peak := 0.0
+		for _, b := range ac.pulses {
+			peak = max(peak, b.cost)
+		}
 		win := float32(activeWindow)
-		for i, b := range s.pulses {
+		inV := in.Peek()
+		for i, b := range ac.pulses {
 			age := float32(t.Sub(b.at))
 			if age < 0 {
 				age = 0
@@ -310,47 +442,37 @@ func beats(c *ui.Context, pal palette, s activeSession, now time.Time, moving bo
 			if peak > 0 {
 				v = 0.18 + 0.82*float32(math.Sqrt(b.cost/peak))
 			}
-			bh := max((h-4)*v*in, 2)
-			a := 0.35 + 0.55*(1-age/win)
-			col := from.Mix(to, (x-r.X)/r.W)
-			p.Fill(ui.Rect{X: x - 1.5, Y: base - bh, W: 3, H: bh}, col.Alpha(a), 1.5)
-			if i == len(s.pulses)-1 && moving {
+			bh := max((h-4)*v*inV, 2)
+			al := 0.35 + 0.55*(1-age/win)
+			col := from.Mix(to, (x-r.X)/max(r.W, 1))
+			p.Fill(ui.Rect{X: x - 1.5, Y: base - bh, W: 3, H: bh}, col.Alpha(al), 1.5)
+			if i == len(ac.pulses)-1 && moving {
 				k := float32(p.Now().UnixMilli()%1800) / 1800
 				rad := 3 + 5*k
 				p.FillPath((&ui.Path{}).Circle(x, base-bh, rad), newest.Alpha(0.3*(1-k)))
 				p.FillPath((&ui.Path{}).Circle(x, base-bh, 2.5), newest)
 			}
 		}
-		left := trf("minutesAgo", int(activeWindow/time.Minute))
-		p.Text(r.X, base+2, left, 10, faint)
-		w, _ := p.MeasureText(0, ui.Span{Text: tr("now"), Size: 10})
-		p.Text(r.X+r.W-w, base+2, tr("now"), 10, faint)
+		drawText(p, r.X, base+3, leftLabel, 10, colFaint)
+		drawTextRight(p, r.X+r.W, base+3, rightLabel, 10, colFaint)
 		if moving {
-			p.After(liveFrame)
+			p.RepaintAfter(liveFrame)
 		}
 	})
 }
 
 // idleBody is the deck's place when nothing runs: the orb's place, dark.
-func idleBody(c *ui.Context, pal palette) {
-	ui.Row(c).Gap(16).AlignItems(ui.Center).Grow(1).Children(func() {
-		well, faint := pal.well, pal.faint
-		ui.Box(c).Size(84, 84).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+func idleBody() {
+	ui.Row().Style(s.Gap(16), s.Align(s.Center), s.Grow(1)).Children(func() {
+		ui.Box().Style(s.Width(84), s.Height(84), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
 			cx, cy := r.X+r.W/2, r.Y+r.H/2
-			p.FillPath((&ui.Path{}).Circle(cx, cy, 30), well)
-			p.StrokePath(ringPath(cx, cy, 24), 1.5, faint.Alpha(0.4))
-			p.FillPath((&ui.Path{}).Circle(cx, cy, 4), faint)
+			p.FillPath((&ui.Path{}).Circle(cx, cy, 30), colWell)
+			p.StrokePath(ringPath(cx, cy, 24), 1.5, colFaint.Alpha(0.4))
+			p.FillPath((&ui.Path{}).Circle(cx, cy, 4), colFaint)
 		})
-		ui.Column(c).Gap(3).MinWidth(0).Grow(1).Children(func() {
-			ui.Text(c, tr("noActiveTitle")).FontSize(15).FontWeight(650).TextColor(pal.ink)
-			ui.Text(c, tr("noActiveHint")).FontSize(12.5).TextColor(pal.muted).MaxLines(2)
+		ui.Column().Style(s.Gap(3), s.MinWidth(0), s.Grow(1)).Children(func() {
+			ui.Text(tr("noActiveTitle")).Style(s.FontSize(15), s.FontWeight(s.Weight(650)), s.TextColor(colInk))
+			ui.Text(tr("noActiveHint")).Style(s.FontSize(12.5), s.TextColor(colMuted), s.MaxLines(2))
 		})
 	})
-}
-
-func itoaN(n int) string {
-	if n < 0 {
-		return "—"
-	}
-	return fmtInt(int64(n))
 }

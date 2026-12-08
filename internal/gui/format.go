@@ -13,8 +13,14 @@ import (
 // fmtUSD formats an API-equivalent cost: cents below $1000, whole dollars
 // with separators above, compact past a million.
 func fmtUSD(v float64) string {
-	v *= curRate
-	sym := curSym
+	return fmtMoney(displayCurrency{sym: curSym, rate: curRate}, v)
+}
+
+// fmtMoney formats an API-equivalent cost using c; reactive bindings call it
+// with curSig.Get() so currency and FX-rate edits update live.
+func fmtMoney(c displayCurrency, v float64) string {
+	v *= c.rate
+	sym := c.sym
 	switch {
 	case v == 0:
 		return sym + "0"
@@ -30,18 +36,22 @@ func fmtUSD(v float64) string {
 
 // fmtUSDShort is fmtUSD without cents from 100 up, for axes and tight spots.
 func fmtUSDShort(v float64) string {
-	w := v * curRate
+	return fmtMoneyShort(displayCurrency{sym: curSym, rate: curRate}, v)
+}
+
+func fmtMoneyShort(c displayCurrency, v float64) string {
+	w := v * c.rate
 	switch {
 	case w == 0:
-		return curSym + "0"
+		return c.sym + "0"
 	case w < 100:
-		return fmtUSD(v)
+		return fmtMoney(c, v)
 	case w < 10000:
-		return curSym + group(int64(math.Round(w)))
+		return c.sym + group(int64(math.Round(w)))
 	case w < 1e6:
-		return curSym + strconv.FormatFloat(w/1e3, 'f', 1, 64) + "k"
+		return c.sym + strconv.FormatFloat(w/1e3, 'f', 1, 64) + "k"
 	}
-	return curSym + strconv.FormatFloat(w/1e6, 'f', 1, 64) + "M"
+	return c.sym + strconv.FormatFloat(w/1e6, 'f', 1, 64) + "M"
 }
 
 // fmtTokens is a compact token count: 950, 12.3K, 4.56M, 1.2B.
