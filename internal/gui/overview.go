@@ -32,12 +32,15 @@ func (a *App) overviewPage() {
 			})
 			a.tokenUsageCard()
 			a.spendCard()
-			ui.Show(func() bool { return len(a.quotas.Get()) > 0 }, func() {
+			// The card stays while a provider can be signed in to, so an
+			// installed but signed-out tool has somewhere to sign in.
+			ui.Show(func() bool { return len(a.quotas.Get()) > 0 || len(a.quotaAuth.Get()) > 0 }, func() {
 				a.quotaCard()
 			})
 			ui.Row().Style(s.Gap(12), s.Align(s.Center), s.Padding(8, 2, 0, 2)).Children(func() {
 				ui.Text(tr("breakdown")).Style(s.Font(display), s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(colInk))
 				ui.Spacer()
+				pills("ov-break-metric", a.ovBreakMetric, false, nil, tr("metricCost"), tr("metricTokens"))
 				pills("ov-range", a.chartRange, false, nil, tr("range7"), tr("range30"), tr("range90"))
 			})
 			ui.Row().Style(s.Gap(16), s.Align(s.Stretch)).Children(func() {
@@ -872,8 +875,12 @@ func (a *App) toolShare() ui.Element {
 		ui.Dynamic(func() {
 			ov := a.ov.Get()
 			k := a.chartRange.Get()
+			metric := a.ovBreakMetric.Get()
 			rows := ov.byTool[k]
 			total := ov.totals[k].CostUSD
+			if metric == 1 {
+				rows, total = ov.byToolTokens[k], float64(shown(ov.totals[k].Tokens))
+			}
 			c := curSig.Get()
 			if len(rows) == 0 {
 				caption(tr("noUsage"))
@@ -884,7 +891,13 @@ func (a *App) toolShare() ui.Element {
 					break
 				}
 				h := model.Harness(b.Key)
-				shareRow(func() { toolBadge(h, 18) }, h.DisplayName(), fmtMoney(c, b.CostUSD), fmtPct(frac(b.CostUSD, total)), frac(b.CostUSD, total), harnessColor(h))
+				if metric == 1 {
+					f := frac(float64(shown(b.Tokens)), total)
+					shareRow(func() { toolBadge(h, 18) }, h.DisplayName(), fmtTokens(shown(b.Tokens)), fmtPct(f), f, harnessColor(h))
+				} else {
+					f := frac(b.CostUSD, total)
+					shareRow(func() { toolBadge(h, 18) }, h.DisplayName(), fmtMoney(c, b.CostUSD), fmtPct(f), f, harnessColor(h))
+				}
 			}
 		})
 	})
@@ -897,8 +910,12 @@ func (a *App) modelShare() ui.Element {
 		ui.Dynamic(func() {
 			ov := a.ov.Get()
 			k := a.chartRange.Get()
+			metric := a.ovBreakMetric.Get()
 			rows := ov.byModel[k]
 			total := ov.totals[k].CostUSD
+			if metric == 1 {
+				rows, total = ov.byModelTokens[k], float64(shown(ov.totals[k].Tokens))
+			}
 			c := curSig.Get()
 			if len(rows) == 0 {
 				caption(tr("noUsage"))
@@ -911,6 +928,11 @@ func (a *App) modelShare() ui.Element {
 				label := b.Label
 				if label == "" {
 					label = b.Key
+				}
+				if metric == 1 {
+					f := frac(float64(shown(b.Tokens)), total)
+					shareRow(nil, label, fmtTokens(shown(b.Tokens)), fmtPct(f), f, seriesAt(i))
+					continue
 				}
 				value := fmtMoney(c, b.CostUSD)
 				if b.Unpriced == b.Requests && b.Requests > 0 {

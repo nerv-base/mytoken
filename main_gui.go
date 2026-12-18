@@ -24,14 +24,15 @@ func guiDeps(a *app.App) gui.Deps {
 	p := &prefs{a: a, sys: time.Local}
 	p.applyZone(p.Pref(gui.PrefTimezone))
 	return gui.Deps{
-		Query:   a.Query,
-		Quotas:  func() []gui.Quota { return quotas(a.Quota) },
-		Sources: sources{a},
-		Prices:  prices{a},
-		Maint:   maint{a},
-		Prefs:   p,
-		Version: versionLabel(),
-		Export:  exporter{a},
+		Query:     a.Query,
+		Quotas:    func() []gui.Quota { return quotas(a.Quota) },
+		QuotaAuth: quotaAuth{a},
+		Sources:   sources{a},
+		Prices:    prices{a},
+		Maint:     maint{a},
+		Prefs:     p,
+		Version:   versionLabel(),
+		Export:    exporter{a},
 	}
 }
 
@@ -54,6 +55,10 @@ func quotas(s *plan.Service) []gui.Quota {
 			problems[st.Provider] = st.Reason.Text()
 		}
 	}
+	auths := map[string]plan.AuthAccount{}
+	for _, ac := range s.AuthAccounts(context.Background()) {
+		auths[ac.Provider] = ac
+	}
 	var out []gui.Quota
 	now := time.Now()
 	for _, snap := range s.Detected() {
@@ -61,6 +66,10 @@ func quotas(s *plan.Service) []gui.Quota {
 			ID: snap.Provider, Name: quotaName(snap.Provider), Plan: plan.PlanLabel(snap.Plan),
 			Source: snap.Source, FetchedAt: snap.FetchedAt, Err: problems[snap.Provider],
 			SignIn: signIn[snap.Provider],
+		}
+		if ac, ok := auths[snap.Provider]; ok {
+			q.Account = ac.Account
+			q.CanLogout = ac.SignedIn
 		}
 		delete(signIn, snap.Provider)
 		for _, w := range snap.Windows {
@@ -87,10 +96,46 @@ func quotas(s *plan.Service) []gui.Quota {
 	// Accounts whose login was turned away before any figure came in.
 	for _, st := range s.Statuses() {
 		if signIn[st.Provider] {
-			out = append(out, gui.Quota{ID: st.Provider, Name: quotaName(st.Provider), SignIn: true})
+			q := gui.Quota{ID: st.Provider, Name: quotaName(st.Provider), SignIn: true}
+			if ac, ok := auths[st.Provider]; ok {
+				q.Account = ac.Account
+			}
+			out = append(out, q)
 		}
 	}
 	return out
+}
+
+// quotaAuth adapts the plan service's optional sign-in providers to the
+// interface.
+type quotaAuth struct{ a *app.App }
+
+func (q quotaAuth) Accounts(ctx context.Context) []gui.QuotaAuthAccount {
+	if q.a == nil || q.a.Quota == nil {
+		return nil
+	}
+	accounts := q.a.Quota.AuthAccounts(ctx)
+	out := make([]gui.QuotaAuthAccount, len(accounts))
+	for i, ac := range accounts {
+		out[i] = gui.QuotaAuthAccount{
+			ID: ac.Provider, Name: quotaName(ac.Provider), SignedIn: ac.SignedIn, Account: ac.Account,
+		}
+	}
+	return out
+}
+
+func (q quotaAuth) Login(ctx context.Context, id string) error {
+	if q.a == nil || q.a.Quota == nil {
+		return fmt.Errorf("quota sign-in is unavailable")
+	}
+	return q.a.Quota.Login(ctx, id)
+}
+
+func (q quotaAuth) Logout(ctx context.Context, id string) error {
+	if q.a == nil || q.a.Quota == nil {
+		return fmt.Errorf("quota sign-out is unavailable")
+	}
+	return q.a.Quota.Logout(ctx, id)
 }
 
 func quotaName(id string) string {
@@ -101,6 +146,8 @@ func quotaName(id string) string {
 		return "Claude"
 	case "cursor":
 		return "Cursor"
+	case "antigravity":
+		return "Antigravity"
 	case "copilot":
 		return "GitHub Copilot"
 	case "glm":

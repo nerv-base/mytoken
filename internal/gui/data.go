@@ -39,9 +39,30 @@ type Quota struct {
 	// SignIn is set when the service turned the stored login away: the
 	// tool needs signing in again (MyToken never refreshes a login).
 	SignIn bool
+	// CanLogout marks a provider whose tool has its own sign-in flow that
+	// MyToken can sign out of.
+	CanLogout bool
+	// Account is the account label shown beside the provider, when known.
+	Account string
 	// Daily is what a credit balance lost each day, oldest first, for the
 	// last two weeks; empty when unknown.
 	Daily []QuotaDay
+}
+
+// QuotaAuthAccount is one plan provider whose tool can be signed in from the
+// interface.
+type QuotaAuthAccount struct {
+	ID       string
+	Name     string
+	SignedIn bool
+	Account  string
+}
+
+// QuotaAuth drives the optional sign-in flows of plan providers.
+type QuotaAuth interface {
+	Accounts(ctx context.Context) []QuotaAuthAccount
+	Login(ctx context.Context, id string) error
+	Logout(ctx context.Context, id string) error
 }
 
 // QuotaWindow is one window of a plan quota, or a credit balance.
@@ -157,13 +178,14 @@ const (
 // Deps is everything the interface talks to. Any field may be nil except
 // Query; the matching controls then hide.
 type Deps struct {
-	Query   Query
-	Quotas  func() []Quota
-	Sources Sources
-	Prices  Prices
-	Maint   Maintenance
-	Prefs   Prefs
-	Version string
+	Query     Query
+	Quotas    func() []Quota
+	QuotaAuth QuotaAuth
+	Sources   Sources
+	Prices    Prices
+	Maint     Maintenance
+	Prefs     Prefs
+	Version   string
 
 	// Post runs fn on the UI thread and redraws the windows.
 	Post func(fn func())

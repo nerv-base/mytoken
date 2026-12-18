@@ -255,9 +255,11 @@ func (a *App) quotaCard() {
 		ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
 			ui.Text(tr("planQuota")).Style(cardTitleStyle)
 			ui.Spacer()
-			ui.Text(func() string {
-				return trn("accountsN", len(sorted.Get()))
-			}).Style(s.FontSize(12.5), s.TextColor(colMuted))
+			ui.Show(func() bool { return len(sorted.Get()) > 0 }, func() {
+				ui.Text(func() string {
+					return trn("accountsN", len(sorted.Get()))
+				}).Style(s.FontSize(12.5), s.TextColor(colMuted))
+			})
 			lowCount := ui.NewMemo(func() int {
 				now := a.now()
 				low := 0
@@ -276,9 +278,34 @@ func (a *App) quotaCard() {
 					s.Padding(3, 9), s.Radius(10), s.Background(colBad.Alpha(0.12)), s.NoWrap(true),
 				)
 			})
+			// Providers whose tool is installed but signed out: sign in
+			// here, without leaving the dashboard.
+			ui.Dynamic(func() {
+				accs := a.quotaAuth.Get()
+				busy := a.quotaAuthBusy.Get()
+				for _, acc := range accs {
+					if acc.SignedIn {
+						continue
+					}
+					id := acc.ID
+					if busy == id {
+						caption(tr("quotaSigningIn")).Style(s.FontSize(12), s.NoWrap(true))
+						ui.Button(tr("quotaCancel")).OnClick(func() { a.cancelQuotaLogin() })
+						continue
+					}
+					// The string has no placeholder for the provider's name,
+					// so the name is joined to it here.
+					ui.Button(func() string { return tr("quotaSignIn") + " · " + acc.Name }).Disabled(busy != "").OnClick(func() { a.startQuotaLogin(id) })
+				}
+			})
 		})
+		errorBanner(func() string { return a.quotaAuthErr.Get() })
 		ui.Dynamic(func() {
 			qs := sorted.Get()
+			if len(qs) == 0 {
+				caption(tr("quotaEmptyHint"))
+				return
+			}
 			shown := qs
 			if !a.quotaAll.Get() && len(qs) > 2*quotaCols {
 				shown = qs[:2*quotaCols]
@@ -341,6 +368,19 @@ func (a *App) quotaTile(rv reveal, q Quota, order int, now time.Time) {
 		st = s.Of(quotaTileStyle, quotaTileUrgentStyle)
 	}
 	delay := rv.delay + time.Duration(100+55*order)*time.Millisecond
+	// Whether the provider's tool can be signed in from here; it follows
+	// the list of such providers.
+	canSignIn := func() bool {
+		if !q.SignIn {
+			return false
+		}
+		for _, acc := range a.quotaAuth.Get() {
+			if acc.ID == q.ID {
+				return true
+			}
+		}
+		return false
+	}
 	ui.Column().Style(st).Children(func() {
 		// The name never gives way: the plan shortens first, and where the
 		// figures come from sits on its own line.
@@ -357,10 +397,27 @@ func (a *App) quotaTile(rv reveal, q Quota, order int, now time.Time) {
 						)
 					}
 				})
-				if !q.FetchedAt.IsZero() {
-					ui.Text(tr("viaAPI")+" · "+fmtAgo(now, q.FetchedAt)).Style(s.FontSize(11), s.TextColor(colFaint), s.SingleLine(true), s.Ellipsis("…"))
+				if !q.FetchedAt.IsZero() || q.Account != "" {
+					meta := q.Account
+					if !q.FetchedAt.IsZero() {
+						if meta != "" {
+							meta += " · "
+						}
+						meta += tr("viaAPI") + " · " + fmtAgo(now, q.FetchedAt)
+					}
+					ui.Text(meta).Style(s.FontSize(11), s.TextColor(colFaint), s.SingleLine(true), s.Ellipsis("…"))
 				}
 			})
+			if q.CanLogout {
+				// Light as a link: it must not crowd the name and plan.
+				id := q.ID
+				ui.Text(tr("quotaSignOut")).Style(
+					s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(colMuted),
+					s.Padding(3, 7), s.Radius(6), s.Cursor(s.CursorPointer), s.NoShrink(true),
+					s.Hover(s.TextColor(colBad), s.Background(colBad.Alpha(0.10))),
+					ui.Animate(&ui.Transition{Animation: quick, Colors: true}),
+				).OnClick(func() { a.logoutQuota(id) })
+			}
 		})
 		if bw, ok := balanceOf(q); ok {
 			a.balanceBody(rv, q, bw, delay)
@@ -385,7 +442,11 @@ func (a *App) quotaTile(rv reveal, q Quota, order int, now time.Time) {
 		if q.SignIn {
 			ui.Row().Style(s.Gap(7), s.Align(s.Center), s.Padding(8, 10), s.Radius(8), s.Background(colWarn.Alpha(0.1))).Children(func() {
 				ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(colWarn), s.NoShrink(true))
-				ui.Text(trf("signInAgain", q.Name)).Style(s.FontSize(12), s.TextColor(colWarn), s.MaxLines(2))
+				ui.Text(trf("signInAgain", q.Name)).Style(s.FontSize(12), s.TextColor(colWarn), s.MaxLines(2), s.Grow(1), s.Basis(0), s.MinWidth(0))
+				ui.Show(canSignIn, func() {
+					id := q.ID
+					ui.Button(tr("quotaReSignIn")).Disabled(func() bool { return a.quotaAuthBusy.Get() != "" }).OnClick(func() { a.startQuotaLogin(id) })
+				})
 			})
 		} else if q.Err != "" {
 			ui.Text(q.Err).Style(s.FontSize(11.5), s.TextColor(colWarn), s.MaxLines(2))
