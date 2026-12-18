@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -307,6 +309,103 @@ func TestInstallReplacesForeignTransport(t *testing.T) {
 	}
 	if tr.Proxy == nil {
 		t.Fatal("Install() did not set Proxy on the replacement transport")
+	}
+}
+
+func envMap(env []string) map[string]string {
+	out := make(map[string]string, len(env))
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func TestEnvForHonoursEnvironment(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv("HTTPS_PROXY", "http://env.example:3128")
+	stubSystem(t, settings{HTTPS: "127.0.0.1:7897"})
+	if got := EnvFor("https://accounts.google.com/"); got != nil {
+		t.Fatalf("EnvFor() = %v, want nil when the environment sets a proxy", got)
+	}
+}
+
+func TestEnvForSystemProxy(t *testing.T) {
+	clearProxyEnv(t)
+	stubSystem(t, settings{
+		HTTP:       "127.0.0.1:7897",
+		HTTPS:      "127.0.0.1:7897",
+		Exceptions: []string{"*.internal", "example.org"},
+	})
+	env := envMap(EnvFor("https://accounts.google.com/.well-known/openid-configuration"))
+	want := "http://127.0.0.1:7897"
+	for _, key := range []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"} {
+		if env[key] != want {
+			t.Errorf("%s = %q, want %q", key, env[key], want)
+		}
+	}
+	if _, ok := env["ALL_PROXY"]; ok {
+		t.Error("ALL_PROXY set for an HTTP proxy")
+	}
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		v := env[key]
+		for _, wantPart := range []string{"localhost", "127.0.0.1", "*.internal", "example.org"} {
+			if !strings.Contains(v, wantPart) {
+				t.Errorf("%s = %q, missing %q", key, v, wantPart)
+			}
+		}
+	}
+}
+
+func TestEnvForSOCKSProxy(t *testing.T) {
+	clearProxyEnv(t)
+	stubSystem(t, settings{SOCKS: "127.0.0.1:1080"})
+	env := envMap(EnvFor("https://accounts.google.com/"))
+	want := "socks5://127.0.0.1:1080"
+	for _, key := range []string{"HTTPS_PROXY", "ALL_PROXY", "all_proxy"} {
+		if env[key] != want {
+			t.Errorf("%s = %q, want %q", key, env[key], want)
+		}
+	}
+}
+
+func TestEnvForNoProxy(t *testing.T) {
+	clearProxyEnv(t)
+	stubSystem(t, settings{})
+	if got := EnvFor("https://accounts.google.com/"); got != nil {
+		t.Fatalf("EnvFor() = %v, want nil without a system proxy", got)
+	}
+	if got := EnvFor("not a url"); got != nil {
+		t.Fatalf("EnvFor(invalid) = %v, want nil", got)
+	}
+}
+
+func TestMergeEnvOverridesByKey(t *testing.T) {
+	base := []string{"PATH=/bin", "HTTPS_PROXY=http://old:1", "HOME=/home/me"}
+	got := MergeEnv(base, []string{"HTTPS_PROXY=http://new:2", "NO_BROWSER=1"})
+	if len(got) != 4 {
+		t.Fatalf("MergeEnv = %v, want 4 entries", got)
+	}
+	env := envMap(got)
+	if env["HTTPS_PROXY"] != "http://new:2" || env["NO_BROWSER"] != "1" || env["PATH"] != "/bin" {
+		t.Fatalf("env = %v", env)
+	}
+	// Overrides also de-duplicate each other.
+	got = MergeEnv(nil, []string{"A=1", "A=2"})
+	if len(got) != 1 || got[0] != "A=2" {
+		t.Fatalf("MergeEnv duplicate overrides = %v", got)
+	}
+	// Case sensitivity follows the platform.
+	got = MergeEnv([]string{"https_proxy=http://lower:1"}, []string{"HTTPS_PROXY=http://upper:2"})
+	if runtime.GOOS == "windows" {
+		if len(got) != 1 || got[0] != "HTTPS_PROXY=http://upper:2" {
+			t.Fatalf("MergeEnv windows = %v", got)
+		}
+	} else {
+		if len(got) != 2 {
+			t.Fatalf("MergeEnv unix = %v, want both keys", got)
+		}
 	}
 }
 
