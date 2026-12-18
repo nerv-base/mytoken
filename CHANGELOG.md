@@ -3,6 +3,28 @@
 The section of each version is also what the app's update window shows, so
 every release needs one here (`## 0.2.1`), written for the people updating.
 
+## 0.6.3
+
+- **Sessions are easier to rank and compare.** The Sessions page now switches
+  between **Newest**, **Most tokens**, and **Highest API est.**, with a clear
+  note separating raw token volume from API list-price estimates. Ranked views
+  show top-3 badges, proportional usage bars, and lead with the active metric;
+  the session detail chart and model breakdown switch between API cost and
+  tokens too.
+- **Rank models and tools by tokens, not only cost.** Both the Ranking page
+  (by tool, model, or provider) and the Overview breakdown cards now switch
+  between API cost and token volume.
+- **Antigravity quota no longer loops the browser without a proxy, and supports
+  explicit sign-in.** Background checks now forward the OS proxy to `agy`, run
+  a fast reachability preflight before invoking the CLI, and keep polling
+  strictly headless. When signed out or rejected, the Plan Quota card offers
+  one-click sign-in, cancel, and sign-out actions with clear network feedback.
+- **Built on MyGo 1.0 (`v1.0.0-beta.14`) with a polished interface.** All pages
+  now run on MyGo 1.0's retained signal-based UI with live language and currency
+  switching, refined light and dark surfaces, interactive sparkline and balance
+  tooltips, readable selected rows, a two-line tray session layout, and a
+  smaller release binary.
+
 ## 0.6.2
 
 - **Antigravity quota now comes from the agy CLI's own `/usage` command.** 0.6.1
