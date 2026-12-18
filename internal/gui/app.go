@@ -21,6 +21,13 @@ type App struct {
 	quotas  *ui.Signal[[]Quota]
 	ovJob   job
 	liveJob job // the running sessions' speed, refreshed between requests
+	// quotaAuth lists the providers with a sign-in flow; quotaAuthBusy is the
+	// id currently signing in, and quotaAuthErr the last failure in words.
+	quotaAuth       *ui.Signal[[]QuotaAuthAccount]
+	quotaAuthBusy   *ui.Signal[string]
+	quotaAuthErr    *ui.Signal[string]
+	quotaAuthJob    job
+	quotaAuthCancel context.CancelFunc
 	// trayTitle is the menu-bar text last set.
 	trayTitle    string
 	trayTitleSet bool
@@ -28,6 +35,8 @@ type App struct {
 	recent recentEvents
 	// chartRange is the overview breakdown range: 0 = 7, 1 = 30, 2 = 90 days.
 	chartRange *ui.Signal[int]
+	// ovBreakMetric picks the overview breakdown metric: 0 cost, 1 tokens.
+	ovBreakMetric *ui.Signal[int]
 	// spendTab is the spend card's view: 0 = this month, 1 = today's clock.
 	spendTab *ui.Signal[int]
 	// tokRange is the token card's range (index of rangeDays).
@@ -48,6 +57,8 @@ type App struct {
 	rkJob job
 	// rkDim picks tool (0), model (1) or provider (2).
 	rkDim *ui.Signal[int]
+	// rkMetric picks the ranking metric: 0 cost, 1 tokens.
+	rkMetric *ui.Signal[int]
 
 	pj     *ui.Signal[projects]
 	pjJob  job
@@ -58,13 +69,15 @@ type App struct {
 	ss      *ui.Signal[sessions]
 	ssJob   job
 	ssQuery *ui.Signal[string]
-	// ssSort picks the list order (0 newest, 1 costliest); ssTool keeps
-	// one tool's sessions ("" all).
+	// ssSort picks the list order (0 newest, 1 tokens, 2 costliest); ssTool
+	// keeps one tool's sessions ("" all).
 	ssSort *ui.Signal[int]
 	ssTool *ui.Signal[string]
 	ssSel  *ui.Signal[string]
 	sd     *ui.Signal[sessionDetail]
 	sdJob  job
+	// sdMetric picks the session detail chart metric: 0 cost, 1 tokens.
+	sdMetric *ui.Signal[int]
 
 	rangeSel *ui.Signal[int] // shared by Sessions, Ranking and Projects
 
@@ -82,30 +95,36 @@ var rangeDays = []int{7, 30, 90, 0}
 // New returns the interface over d. Call Start to begin loading.
 func New(d Deps) *App {
 	a := &App{
-		d:          d,
-		page:       ui.NewSignal("overview"),
-		appearance: ui.NewSignal(""),
-		ov:         ui.NewSignalFunc(overview{}, nil),
-		active:     ui.NewSignalFunc([]activeSession(nil), nil),
-		quotas:     ui.NewSignalFunc([]Quota(nil), nil),
-		chartRange: ui.NewSignal(1),
-		spendTab:   ui.NewSignal(0),
-		tokRange:   ui.NewSignal(1),
-		tokAll:     ui.NewSignalFunc(tokenAll{}, nil),
-		quotaAll:   ui.NewSignal(false),
-		deck:       deckState{front: ui.NewSignal("")},
-		rk:         ui.NewSignalFunc(ranking{}, nil),
-		rkDim:      ui.NewSignal(0),
-		pj:         ui.NewSignalFunc(projects{}, nil),
-		pjSel:      ui.NewSignal(""),
-		pjd:        ui.NewSignalFunc(projectDetail{}, nil),
-		ss:         ui.NewSignalFunc(sessions{}, nil),
-		ssQuery:    ui.NewSignal(""),
-		ssSort:     ui.NewSignal(0),
-		ssTool:     ui.NewSignal(""),
-		ssSel:      ui.NewSignal(""),
-		sd:         ui.NewSignalFunc(sessionDetail{}, nil),
-		rangeSel:   ui.NewSignal(1),
+		d:             d,
+		page:          ui.NewSignal("overview"),
+		appearance:    ui.NewSignal(""),
+		ov:            ui.NewSignalFunc(overview{}, nil),
+		active:        ui.NewSignalFunc([]activeSession(nil), nil),
+		quotas:        ui.NewSignalFunc([]Quota(nil), nil),
+		quotaAuth:     ui.NewSignalFunc([]QuotaAuthAccount(nil), nil),
+		quotaAuthBusy: ui.NewSignal(""),
+		quotaAuthErr:  ui.NewSignal(""),
+		chartRange:    ui.NewSignal(1),
+		ovBreakMetric: ui.NewSignal(0),
+		spendTab:      ui.NewSignal(0),
+		tokRange:      ui.NewSignal(1),
+		tokAll:        ui.NewSignalFunc(tokenAll{}, nil),
+		quotaAll:      ui.NewSignal(false),
+		deck:          deckState{front: ui.NewSignal("")},
+		rk:            ui.NewSignalFunc(ranking{}, nil),
+		rkDim:         ui.NewSignal(0),
+		rkMetric:      ui.NewSignal(0),
+		pj:            ui.NewSignalFunc(projects{}, nil),
+		pjSel:         ui.NewSignal(""),
+		pjd:           ui.NewSignalFunc(projectDetail{}, nil),
+		ss:            ui.NewSignalFunc(sessions{}, nil),
+		ssQuery:       ui.NewSignal(""),
+		ssSort:        ui.NewSignal(0),
+		ssTool:        ui.NewSignal(""),
+		ssSel:         ui.NewSignal(""),
+		sd:            ui.NewSignalFunc(sessionDetail{}, nil),
+		sdMetric:      ui.NewSignal(0),
+		rangeSel:      ui.NewSignal(1),
 	}
 	a.set = newSettingsState(a)
 	a.ctx, a.cancel = context.WithCancel(context.Background())
@@ -124,6 +143,7 @@ func (a *App) Start() {
 		a.d.SetLocale(a.pref(PrefLang))
 	}
 	a.reloadAll()
+	a.refreshQuotaAuth()
 	if a.d.Query == nil {
 		return
 	}
@@ -168,6 +188,7 @@ func (a *App) Start() {
 // Stop ends the background work.
 func (a *App) Stop() {
 	a.stopped = true
+	a.cancelQuotaLogin()
 	a.cancel()
 	if a.unsub != nil {
 		a.unsub()
@@ -181,6 +202,7 @@ func (a *App) QuotasChanged() {
 			a.quotas.Set(a.d.Quotas())
 			a.updateTray()
 		}
+		a.refreshQuotaAuth()
 	})
 }
 
@@ -330,7 +352,7 @@ func (a *App) run(j *job, work func(ctx context.Context) func()) {
 
 // busy reports whether any job is running or waiting, for tests.
 func (a *App) busy() bool {
-	for _, j := range []*job{&a.ovJob, &a.liveJob, &a.tokAllJob, &a.rkJob, &a.pjJob, &a.pjdJob, &a.ssJob, &a.sdJob, &a.set.job, &a.set.act} {
+	for _, j := range []*job{&a.ovJob, &a.liveJob, &a.tokAllJob, &a.rkJob, &a.pjJob, &a.pjdJob, &a.ssJob, &a.sdJob, &a.set.job, &a.set.act, &a.quotaAuthJob} {
 		if j.running || j.pending != nil {
 			return true
 		}

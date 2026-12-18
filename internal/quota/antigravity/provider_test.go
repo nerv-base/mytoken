@@ -3,6 +3,7 @@ package antigravity
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -125,8 +126,8 @@ func TestFetchAuthenticationFailure(t *testing.T) {
 		return nil, []byte("Authentication required. Please visit the URL to log in:\nhttps://accounts.google.com/o/oauth2/auth?..."), errors.New("exit status 1")
 	})
 	_, err := p.Fetch(context.Background())
-	if !plan.IsReason(err, plan.ReasonNoCredentials) {
-		t.Fatalf("err = %v, want no_credentials", err)
+	if !plan.IsReason(err, plan.ReasonUnauthorized) {
+		t.Fatalf("err = %v, want unauthorized", err)
 	}
 }
 
@@ -180,8 +181,8 @@ func TestFetchStatusError(t *testing.T) {
 		return []byte(`{"status":"ERROR","error":"authentication failed or timed out"}`), nil, errors.New("exit status 1")
 	})
 	_, err := p.Fetch(context.Background())
-	if !plan.IsReason(err, plan.ReasonNoCredentials) {
-		t.Fatalf("err = %v, want no_credentials", err)
+	if !plan.IsReason(err, plan.ReasonUnauthorized) {
+		t.Fatalf("err = %v, want unauthorized", err)
 	}
 }
 
@@ -283,8 +284,8 @@ func TestClassifyCommandError(t *testing.T) {
 		stderr string
 		want   plan.Reason
 	}{
-		{"Authentication required", plan.ReasonNoCredentials},
-		{"please log in", plan.ReasonNoCredentials},
+		{"Authentication required", plan.ReasonUnauthorized},
+		{"please log in", plan.ReasonUnauthorized},
 		{"rate limit exceeded", plan.ReasonRateLimited},
 		{"unsupported platform", plan.ReasonUnsupported},
 		{"something else", plan.ReasonSourceUnreadable},
@@ -322,5 +323,322 @@ func TestParseUsageTextTrimsCR(t *testing.T) {
 	}
 	if !strings.HasPrefix(reply.Groups[0].DisplayName, "Gemini") {
 		t.Errorf("group = %q", reply.Groups[0].DisplayName)
+	}
+}
+
+type preflightTransport func(*http.Request) (*http.Response, error)
+
+func (f preflightTransport) Do(r *http.Request) (*http.Response, error) { return f(r) }
+
+func failingPreflight() plan.Transport {
+	return preflightTransport(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("dial tcp: connection refused")
+	})
+}
+
+func TestFetchPreflightFailureSkipsCommand(t *testing.T) {
+	called := false
+	p := New(Options{
+		Home:     t.TempDir(),
+		LookPath: func(string) (string, error) { return "/opt/homebrew/bin/agy", nil },
+		Command: func(context.Context, string, ...string) ([]byte, []byte, error) {
+			called = true
+			return []byte(usageJSON), nil, nil
+		},
+		Transport: failingPreflight(),
+	})
+	_, err := p.Fetch(context.Background())
+	if !errors.Is(err, ErrNetworkUnreachable) {
+		t.Fatalf("err = %v, want ErrNetworkUnreachable", err)
+	}
+	if !plan.IsReason(err, plan.ReasonNetwork) {
+		t.Fatalf("err = %v, want network reason", err)
+	}
+	if called {
+		t.Fatal("command ran despite failed preflight")
+	}
+}
+
+func TestFetchCallerCanceledInPreflight(t *testing.T) {
+	called := false
+	started := make(chan struct{})
+	transport := preflightTransport(func(r *http.Request) (*http.Response, error) {
+		close(started)
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	p := New(Options{
+		Home:     t.TempDir(),
+		LookPath: func(string) (string, error) { return "/opt/homebrew/bin/agy", nil },
+		Command: func(context.Context, string, ...string) ([]byte, []byte, error) {
+			called = true
+			return []byte(usageJSON), nil, nil
+		},
+		PreflightEndpoint: "https://example.invalid/.well-known/openid-configuration",
+		Transport:         transport,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Fetch(ctx)
+		done <- err
+	}()
+	<-started
+	cancel()
+	err := <-done
+	if !plan.IsReason(err, plan.ReasonCanceled) {
+		t.Fatalf("err = %v, want canceled", err)
+	}
+	if errors.Is(err, ErrNetworkUnreachable) {
+		t.Fatalf("err = %v, must not be reported as ErrNetworkUnreachable", err)
+	}
+	if called {
+		t.Fatal("command ran despite caller cancellation in preflight")
+	}
+}
+
+func TestFetchPreflightTimeoutIsNetworkUnreachable(t *testing.T) {
+	called := false
+	transport := preflightTransport(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	p := New(Options{
+		Home:     t.TempDir(),
+		LookPath: func(string) (string, error) { return "/opt/homebrew/bin/agy", nil },
+		Command: func(context.Context, string, ...string) ([]byte, []byte, error) {
+			called = true
+			return []byte(usageJSON), nil, nil
+		},
+		PreflightEndpoint: "https://example.invalid/.well-known/openid-configuration",
+		PreflightTimeout:  30 * time.Millisecond,
+		Transport:         transport,
+	})
+	_, err := p.Fetch(context.Background())
+	if !errors.Is(err, ErrNetworkUnreachable) || !plan.IsReason(err, plan.ReasonNetwork) {
+		t.Fatalf("err = %v, want ErrNetworkUnreachable/network", err)
+	}
+	if called {
+		t.Fatal("command ran despite preflight timeout")
+	}
+}
+
+func TestLoginPreflightFailureSkipsInteractive(t *testing.T) {
+	called := false
+	p := New(Options{
+		Home:     t.TempDir(),
+		LookPath: func(string) (string, error) { return "/opt/homebrew/bin/agy", nil },
+		Command:  func(context.Context, string, ...string) ([]byte, []byte, error) { return nil, nil, nil },
+		InteractiveCommand: func(context.Context, string, ...string) ([]byte, []byte, error) {
+			called = true
+			return []byte(usageJSON), nil, nil
+		},
+		Transport: failingPreflight(),
+	})
+	err := p.Login(context.Background())
+	if !errors.Is(err, ErrNetworkUnreachable) || !plan.IsReason(err, plan.ReasonNetwork) {
+		t.Fatalf("err = %v, want ErrNetworkUnreachable/network", err)
+	}
+	if called {
+		t.Fatal("interactive command ran despite failed preflight")
+	}
+}
+
+func TestLoginSingleFlight(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	p := New(Options{
+		Home:     t.TempDir(),
+		LookPath: func(string) (string, error) { return "/opt/homebrew/bin/agy", nil },
+		Command:  func(context.Context, string, ...string) ([]byte, []byte, error) { return nil, nil, nil },
+		InteractiveCommand: func(ctx context.Context, _ string, _ ...string) ([]byte, []byte, error) {
+			close(entered)
+			select {
+			case <-release:
+				return []byte(usageJSON), nil, nil
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		},
+	})
+	done := make(chan error, 1)
+	go func() { done <- p.Login(context.Background()) }()
+	<-entered
+	if err := p.Login(context.Background()); !errors.Is(err, ErrLoginInProgress) {
+		t.Fatalf("second Login err = %v, want ErrLoginInProgress", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("first Login: %v", err)
+	}
+}
+
+func TestLoginInteractiveSuccess(t *testing.T) {
+	var gotBinary string
+	var gotArgs []string
+	p := New(Options{
+		Home:     t.TempDir(),
+		LookPath: func(string) (string, error) { return "/opt/homebrew/bin/agy", nil },
+		Command:  func(context.Context, string, ...string) ([]byte, []byte, error) { return nil, nil, nil },
+		InteractiveCommand: func(_ context.Context, binary string, args ...string) ([]byte, []byte, error) {
+			gotBinary = binary
+			gotArgs = append([]string(nil), args...)
+			return []byte(usageJSON), nil, nil
+		},
+	})
+	if !p.CanSignIn(context.Background()) {
+		t.Fatal("CanSignIn = false with a binary present")
+	}
+	if p.AccountLabel() != "" {
+		t.Fatalf("AccountLabel = %q, want empty", p.AccountLabel())
+	}
+	if err := p.Login(context.Background()); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if gotBinary != "/opt/homebrew/bin/agy" {
+		t.Errorf("binary = %q", gotBinary)
+	}
+	wantArgs := []string{"-p", "/usage", "--output-format", "json"}
+	if !reflect.DeepEqual(gotArgs, wantArgs) {
+		t.Errorf("args = %v, want %v", gotArgs, wantArgs)
+	}
+}
+
+func TestLoginCanceled(t *testing.T) {
+	p := New(Options{
+		Home:     t.TempDir(),
+		LookPath: func(string) (string, error) { return "/opt/homebrew/bin/agy", nil },
+		Command:  func(context.Context, string, ...string) ([]byte, []byte, error) { return nil, nil, nil },
+		InteractiveCommand: func(ctx context.Context, _ string, _ ...string) ([]byte, []byte, error) {
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := p.Login(ctx); !plan.IsReason(err, plan.ReasonCanceled) {
+		t.Fatalf("Login err = %v, want canceled", err)
+	}
+}
+
+func TestLogoutCallsCLI(t *testing.T) {
+	var gotBinary string
+	var gotArgs []string
+	p := New(Options{
+		Home:     t.TempDir(),
+		LookPath: func(string) (string, error) { return "/opt/homebrew/bin/agy", nil },
+		Command: func(_ context.Context, binary string, args ...string) ([]byte, []byte, error) {
+			gotBinary = binary
+			gotArgs = append([]string(nil), args...)
+			return nil, nil, nil
+		},
+	})
+	if err := p.Logout(context.Background()); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+	if gotBinary != "/opt/homebrew/bin/agy" || !reflect.DeepEqual(gotArgs, []string{"logout"}) {
+		t.Fatalf("logout command = %q %v", gotBinary, gotArgs)
+	}
+
+	missing := New(Options{
+		Home:     t.TempDir(),
+		Binary:   "agy-not-installed",
+		LookPath: func(string) (string, error) { return "", errors.New("not found") },
+	})
+	if err := missing.Logout(context.Background()); err != nil {
+		t.Fatalf("Logout without binary: %v", err)
+	}
+}
+
+func TestLogoutHidesSignedInUntilLogin(t *testing.T) {
+	home := t.TempDir()
+	agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := New(Options{
+		Home:     home,
+		LookPath: func(string) (string, error) { return "/opt/homebrew/bin/agy", nil },
+		Command: func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+			if len(args) == 1 && args[0] == "logout" {
+				return nil, nil, nil
+			}
+			return []byte(usageJSON), nil, nil
+		},
+		InteractiveCommand: func(context.Context, string, ...string) ([]byte, []byte, error) {
+			return []byte(usageJSON), nil, nil
+		},
+	})
+	if !p.SignedIn(context.Background()) || !p.Detect(context.Background()) {
+		t.Fatal("Detect/SignedIn = false before logout, want true")
+	}
+	if err := p.Logout(context.Background()); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+	if p.Detect(context.Background()) || p.SignedIn(context.Background()) {
+		t.Fatal("Detect/SignedIn = true after logout with the data dir still present, want false")
+	}
+	if err := p.Login(context.Background()); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if !p.Detect(context.Background()) || !p.SignedIn(context.Background()) {
+		t.Fatal("Detect/SignedIn = false after login, want true")
+	}
+}
+
+func TestClassifyAuthAndNetworkErrors(t *testing.T) {
+	auth := []string{"unauthorized", "sign in required", "not authenticated", "browser login", "please log in"}
+	for _, msg := range auth {
+		if err := classifyCommandError([]byte(msg)); !plan.IsReason(err, plan.ReasonUnauthorized) {
+			t.Errorf("classifyCommandError(%q) = %v, want unauthorized", msg, err)
+		}
+		if err := classifyStatusError(msg); !plan.IsReason(err, plan.ReasonUnauthorized) {
+			t.Errorf("classifyStatusError(%q) = %v, want unauthorized", msg, err)
+		}
+	}
+	network := []string{
+		"request timeout", "timed out", "connection refused", "no such host", "unexpected eof",
+		"network is down", "proxy error", "tls handshake", "dial tcp 1.2.3.4:443", "host unreachable",
+	}
+	for _, msg := range network {
+		if err := classifyCommandError([]byte(msg)); !plan.IsReason(err, plan.ReasonNetwork) {
+			t.Errorf("classifyCommandError(%q) = %v, want network", msg, err)
+		}
+		if err := classifyStatusError(msg); !plan.IsReason(err, plan.ReasonNetwork) {
+			t.Errorf("classifyStatusError(%q) = %v, want network", msg, err)
+		}
+	}
+}
+
+func TestHeadlessEnv(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+	t.Setenv("NO_BROWSER", "")
+	t.Setenv("BROWSER", "")
+	t.Setenv("SSH_CONNECTION", "")
+	t.Setenv("CI", "")
+	t.Setenv("TERM", "")
+
+	envValues := func(env []string) map[string]string {
+		out := map[string]string{}
+		for _, entry := range env {
+			if k, v, ok := strings.Cut(entry, "="); ok {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	head := envValues(headlessEnv())
+	for key, want := range map[string]string{
+		"NO_BROWSER": "1", "BROWSER": "false", "SSH_CONNECTION": "1", "CI": "1", "TERM": "dumb",
+	} {
+		if head[key] != want {
+			t.Errorf("headless env %s = %q, want %q", key, head[key], want)
+		}
+	}
+	inter := envValues(interactiveEnv())
+	for _, key := range []string{"NO_BROWSER", "SSH_CONNECTION"} {
+		if inter[key] != "" {
+			t.Errorf("interactive env %s = %q, want unset", key, inter[key])
+		}
 	}
 }

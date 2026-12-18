@@ -29,21 +29,38 @@ func (a *App) rankingPage() {
 		a.heatmapCard()
 		el, _ := rcard(0, false)
 		el.Children(func() {
-			cardTitle(tr("costRanking"), func() {
-				pills("rk-dim", a.rkDim, false, nil, tr(rankDims[0]), tr(rankDims[1]), tr(rankDims[2]))
+			cardTitleDyn(func() string {
+				if a.rkMetric.Get() == 1 {
+					return tr("tokenRanking")
+				}
+				return tr("costRanking")
+			}, func() {
+				ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+					pills("rk-metric", a.rkMetric, false, nil, tr("metricCost"), tr("metricTokens"))
+					pills("rk-dim", a.rkDim, false, nil, tr(rankDims[0]), tr(rankDims[1]), tr(rankDims[2]))
+				})
 			})
 			ui.Dynamic(func() {
 				rk := a.rk.Get()
 				dim := a.rkDim.Get()
-				rows := rk.dims[dim]
+				metric := a.rkMetric.Get()
+				rows, top, total := rk.dims[dim], 0.0, rk.totalCost
+				if metric == 1 {
+					rows = rk.dimsByTokens[dim]
+					if len(rows) > 0 {
+						top = float64(shown(rows[0].Tokens))
+					}
+					total = float64(rk.totalTokens)
+				} else if len(rows) > 0 {
+					top = rows[0].CostUSD
+				}
 				if len(rows) == 0 {
 					caption(tr("noUsage"))
 					return
 				}
-				top := rows[0].CostUSD
 				ui.Column().Style(s.Gap(4)).Children(func() {
 					for i, b := range rows {
-						a.rankRow(dim, i, b, top, rk.totalCost)
+						a.rankRow(dim, i, b, top, total, metric)
 					}
 				})
 			})
@@ -53,7 +70,7 @@ func (a *App) rankingPage() {
 	})
 }
 
-func (a *App) rankRow(dim, i int, b query.Bucket, top, total float64) {
+func (a *App) rankRow(dim, i int, b query.Bucket, top, total float64, metric int) {
 	label := b.Label
 	if label == "" {
 		label = b.Key
@@ -78,21 +95,39 @@ func (a *App) rankRow(dim, i int, b query.Bucket, top, total float64) {
 				}
 				ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(colInk), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
 				ui.Spacer()
-				caption(trf("rankSub", fmtTokens(shown(b.Tokens)), fmtInt(b.Requests))).Style(s.NoWrap(true), tabularStyle)
+				if metric == 1 {
+					caption(func() string {
+						return trf("rankSubCost", costTextMoney(curSig.Get(), b.CostUSD, b.Unpriced, b.Requests), fmtInt(b.Requests))
+					}).Style(s.NoWrap(true), tabularStyle)
+				} else {
+					caption(trf("rankSub", fmtTokens(shown(b.Tokens)), fmtInt(b.Requests))).Style(s.NoWrap(true), tabularStyle)
+				}
 			})
-			bar(frac(b.CostUSD, top), col, 6)
+			if metric == 1 {
+				bar(frac(float64(shown(b.Tokens)), top), col, 6)
+			} else {
+				bar(frac(b.CostUSD, top), col, 6)
+			}
 		})
 		ui.Column().Style(s.Gap(2), s.Align(s.End), s.Width(96), s.NoShrink(true)).Children(func() {
-			ui.Text(func() string {
-				return costTextMoney(curSig.Get(), b.CostUSD, b.Unpriced, b.Requests)
-			}).Style(s.FontSize(14), s.FontWeight(s.Bold), s.TextColor(colInk), tabularStyle, s.NoWrap(true))
-			caption(fmtPct(frac(b.CostUSD, total))).Style(s.FontSize(11), tabularStyle)
+			if metric == 1 {
+				ui.Text(fmtTokens(shown(b.Tokens))).Style(s.FontSize(14), s.FontWeight(s.Bold), s.TextColor(colInk), tabularStyle, s.NoWrap(true))
+				caption(fmtPct(frac(float64(shown(b.Tokens)), total))).Style(s.FontSize(11), tabularStyle)
+			} else {
+				ui.Text(func() string {
+					return costTextMoney(curSig.Get(), b.CostUSD, b.Unpriced, b.Requests)
+				}).Style(s.FontSize(14), s.FontWeight(s.Bold), s.TextColor(colInk), tabularStyle, s.NoWrap(true))
+				caption(fmtPct(frac(b.CostUSD, total))).Style(s.FontSize(11), tabularStyle)
+			}
 		})
 	})
 }
 
 // rankNo is a rank number; the first three stand out.
-func rankNo(n int) {
+func rankNo(n int) { rankBadge(n, 26, 8) }
+
+// rankBadge is a rank number in a box of the given size.
+func rankBadge(n int, box, radius float32) {
 	bg, fg := colWell, colMuted
 	switch n {
 	case 1:
@@ -102,8 +137,8 @@ func rankNo(n int) {
 	case 3:
 		bg, fg = s.Hex("#D08A5B").Alpha(0.22), colBronzeFg
 	}
-	ui.Column().Style(s.Width(26), s.Height(26), s.Radius(8), s.Background(bg), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-		ui.Text(fmt.Sprint(n)).Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(fg), tabularStyle)
+	ui.Column().Style(s.Width(box), s.Height(box), s.Radius(radius), s.Background(bg), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+		ui.Text(fmt.Sprint(n)).Style(s.FontSize(box*0.46), s.FontWeight(s.Bold), s.TextColor(fg), tabularStyle)
 	})
 }
 

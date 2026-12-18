@@ -15,20 +15,29 @@ package antigravity
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nerv-base/mytoken/internal/quota/plan"
+	"github.com/nerv-base/mytoken/internal/sysproxy"
 )
 
 // ProviderID is the stable id used in settings keys and by the dashboard.
 const ProviderID = "antigravity"
+
+// DefaultPreflightEndpoint is the lightweight HTTPS endpoint checked before
+// the CLI runs. It proves that Google is reachable (directly or through the
+// system proxy) without touching any account API.
+const DefaultPreflightEndpoint = "https://accounts.google.com/.well-known/openid-configuration"
 
 const (
 	// usagePrompt is a built-in read-only slash command; it performs no model
@@ -36,6 +45,16 @@ const (
 	usagePrompt = "/usage"
 	// maxOutputBytes bounds one CLI response.
 	maxOutputBytes = 1 << 20
+	// defaultPreflightTimeout bounds the reachability check.
+	defaultPreflightTimeout = 3 * time.Second
+)
+
+var (
+	// ErrLoginInProgress is returned when a login is already running.
+	ErrLoginInProgress = errors.New("antigravity: login already in progress")
+	// ErrNetworkUnreachable wraps a preflight failure: the CLI was not started
+	// because Google could not be reached.
+	ErrNetworkUnreachable = errors.New("antigravity: network unreachable")
 )
 
 // CommandFunc runs the agy CLI and returns stdout and stderr. It is injectable
@@ -58,16 +77,34 @@ type Options struct {
 	LookPath func(string) (string, error)
 	// Command runs the binary; defaults to exec.CommandContext.
 	Command CommandFunc
+	// Transport performs the preflight request; defaults to
+	// plan.DefaultTransport(), which follows the system proxy.
+	Transport plan.Transport
+	// PreflightEndpoint overrides DefaultPreflightEndpoint; tests point it at
+	// an httptest server.
+	PreflightEndpoint string
+	// PreflightTimeout bounds the preflight request; defaults to 3 seconds.
+	PreflightTimeout time.Duration
+	// InteractiveCommand runs the CLI for a user-initiated login, where the
+	// browser may open; defaults to runInteractiveCommand.
+	InteractiveCommand CommandFunc
 }
 
 // Provider reports Antigravity's Gemini quota through the agy CLI.
 type Provider struct {
-	binary   string
-	agyDir   string
-	now      func() time.Time
-	lookPath func(string) (string, error)
-	command  CommandFunc
-	home     string
+	binary             string
+	agyDir             string
+	now                func() time.Time
+	lookPath           func(string) (string, error)
+	command            CommandFunc
+	interactiveCommand CommandFunc
+	transport          plan.Transport
+	preflightEndpoint  string
+	preflightTimeout   time.Duration
+	preflightEnabled   bool
+	home               string
+	loginInProgress    atomic.Bool
+	signedOut          atomic.Bool
 }
 
 // New returns the Antigravity provider.
@@ -100,13 +137,33 @@ func New(opts Options) *Provider {
 	if command == nil {
 		command = runCommand
 	}
+	interactive := opts.InteractiveCommand
+	if interactive == nil {
+		interactive = runInteractiveCommand
+	}
+	endpoint := strings.TrimSpace(opts.PreflightEndpoint)
+	if endpoint == "" {
+		endpoint = DefaultPreflightEndpoint
+	}
+	timeout := opts.PreflightTimeout
+	if timeout <= 0 {
+		timeout = defaultPreflightTimeout
+	}
+	// Offline unit tests inject only Command; production and tests that inject
+	// a transport or an endpoint run the real reachability check.
+	preflightEnabled := opts.Command == nil || opts.Transport != nil || strings.TrimSpace(opts.PreflightEndpoint) != ""
 	return &Provider{
-		binary:   binary,
-		agyDir:   agyDir,
-		now:      now,
-		lookPath: lookPath,
-		command:  command,
-		home:     home,
+		binary:             binary,
+		agyDir:             agyDir,
+		now:                now,
+		lookPath:           lookPath,
+		command:            command,
+		interactiveCommand: interactive,
+		transport:          opts.Transport,
+		preflightEndpoint:  endpoint,
+		preflightTimeout:   timeout,
+		preflightEnabled:   preflightEnabled,
+		home:               home,
 	}
 }
 
@@ -119,6 +176,9 @@ func (p *Provider) DisplayName() string { return "Antigravity" }
 // Detect reports whether the agy CLI is installed and has been used on this
 // machine. It is local and never runs the CLI.
 func (p *Provider) Detect(context.Context) bool {
+	if p.signedOut.Load() {
+		return false
+	}
 	if _, ok := p.resolveBinary(); !ok {
 		return false
 	}
@@ -131,6 +191,9 @@ func (p *Provider) Fetch(ctx context.Context) (plan.Snapshot, error) {
 	binary, ok := p.resolveBinary()
 	if !ok {
 		return plan.Snapshot{}, plan.NewError(plan.ReasonNoCredentials, nil)
+	}
+	if err := p.preflight(ctx); err != nil {
+		return plan.Snapshot{}, err
 	}
 	stdout, stderr, err := p.command(ctx, binary, "-p", usagePrompt, "--output-format", "json")
 	if err != nil {
@@ -148,13 +211,149 @@ func (p *Provider) Fetch(ctx context.Context) (plan.Snapshot, error) {
 	if err != nil {
 		return plan.Snapshot{}, err
 	}
-	return p.snapshot(reply)
+	snap, err := p.snapshot(reply)
+	if err != nil {
+		return plan.Snapshot{}, err
+	}
+	p.signedOut.Store(false)
+	return snap, nil
 }
 
-// runCommand executes one bounded CLI command.
+// preflight proves Google is reachable before the CLI runs. Without a proxy or
+// connection, the CLI would otherwise open a browser and hang in the
+// background.
+func (p *Provider) preflight(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return plan.NewError(plan.ReasonCanceled, err)
+	}
+	if !p.preflightEnabled {
+		return nil
+	}
+	timeout := p.preflightTimeout
+	if timeout <= 0 {
+		timeout = defaultPreflightTimeout
+	}
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	tp := p.transport
+	if tp == nil {
+		tp = plan.DefaultTransport()
+	}
+	endpoint := p.preflightEndpoint
+	if endpoint == "" {
+		endpoint = DefaultPreflightEndpoint
+	}
+	if _, err := plan.DoJSON(pctx, tp, http.MethodGet, endpoint, nil, nil, 64<<10); err != nil {
+		if ctx.Err() != nil {
+			return plan.NewError(plan.ReasonCanceled, ctx.Err())
+		}
+		return fmt.Errorf("%w: %w", ErrNetworkUnreachable, plan.NewError(plan.ReasonNetwork, err))
+	}
+	return nil
+}
+
+// CanSignIn implements plan.AuthProvider.
+func (p *Provider) CanSignIn(context.Context) bool {
+	_, ok := p.resolveBinary()
+	return ok
+}
+
+// SignedIn implements plan.AuthProvider.
+func (p *Provider) SignedIn(ctx context.Context) bool { return p.Detect(ctx) }
+
+// AccountLabel implements plan.AuthProvider.
+func (p *Provider) AccountLabel() string { return "" }
+
+// Login runs the CLI interactively once so its own sign-in flow can open a
+// browser and persist the session. Background polling never does this.
+func (p *Provider) Login(ctx context.Context) error {
+	if !p.loginInProgress.CompareAndSwap(false, true) {
+		return ErrLoginInProgress
+	}
+	defer p.loginInProgress.Store(false)
+	binary, ok := p.resolveBinary()
+	if !ok {
+		return plan.NewError(plan.ReasonNoCredentials, nil)
+	}
+	if err := p.preflight(ctx); err != nil {
+		return err
+	}
+	stdout, stderr, err := p.interactiveCommand(ctx, binary, "-p", usagePrompt, "--output-format", "json")
+	if err != nil {
+		if ctx.Err() != nil {
+			return plan.NewError(plan.ReasonCanceled, err)
+		}
+		if _, parseErr := parseUsageOutput(stdout); parseErr != nil && !plan.IsReason(parseErr, plan.ReasonMalformed) {
+			return parseErr
+		}
+		return classifyCommandError(stderr)
+	}
+	reply, err := parseUsageOutput(stdout)
+	if err != nil {
+		return err
+	}
+	if _, err := p.snapshot(reply); err != nil {
+		return err
+	}
+	p.signedOut.Store(false)
+	return nil
+}
+
+// Logout clears the CLI's stored session. A missing binary is a no-op.
+func (p *Provider) Logout(ctx context.Context) error {
+	binary, ok := p.resolveBinary()
+	if !ok {
+		return nil
+	}
+	_, stderr, err := p.command(ctx, binary, "logout")
+	if err != nil {
+		if ctx.Err() != nil {
+			return plan.NewError(plan.ReasonCanceled, err)
+		}
+		return classifyCommandError(stderr)
+	}
+	p.signedOut.Store(true)
+	return nil
+}
+
+// headlessEnv builds the environment for background CLI runs: the system
+// proxy is forwarded, and every signal that could open a browser is disabled
+// so a missing login is reported instead of popping a window.
+func headlessEnv() []string {
+	overrides := append(sysproxy.EnvFor(DefaultPreflightEndpoint),
+		"NO_BROWSER=1", "BROWSER=false", "SSH_CONNECTION=1", "CI=1", "TERM=dumb")
+	return sysproxy.MergeEnv(os.Environ(), overrides)
+}
+
+// interactiveEnv builds the environment for a user-initiated login: the system
+// proxy is forwarded, while browser launch remains allowed.
+func interactiveEnv() []string {
+	return sysproxy.MergeEnv(os.Environ(), sysproxy.EnvFor(DefaultPreflightEndpoint))
+}
+
+// runCommand executes one bounded headless CLI command.
 func runCommand(ctx context.Context, binary string, args ...string) ([]byte, []byte, error) {
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.WaitDelay = 2 * time.Second
+	cmd.Env = headlessEnv()
+	cmd.Stdin = strings.NewReader("")
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	out := []byte(stdout.String())
+	if len(out) > maxOutputBytes {
+		return nil, nil, fmt.Errorf("antigravity: output exceeds %d bytes", maxOutputBytes)
+	}
+	return out, []byte(stderr.String()), err
+}
+
+// runInteractiveCommand executes the CLI for a user-initiated login, where the
+// browser may open.
+func runInteractiveCommand(ctx context.Context, binary string, args ...string) ([]byte, []byte, error) {
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Env = interactiveEnv()
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -208,10 +407,10 @@ func (p *Provider) binaryDirs() []string {
 // CLI's stderr can contain a login URL, so it is inspected but never returned.
 func classifyCommandError(stderr []byte) error {
 	msg := strings.ToLower(string(stderr))
+	if reason, ok := classifyAuthOrNetwork(msg); ok {
+		return plan.NewError(reason, nil)
+	}
 	switch {
-	case strings.Contains(msg, "authentication"), strings.Contains(msg, "log in"),
-		strings.Contains(msg, "login"), strings.Contains(msg, "unauthorized"):
-		return plan.NewError(plan.ReasonNoCredentials, nil)
 	case strings.Contains(msg, "rate limit"), strings.Contains(msg, "too many requests"):
 		return plan.NewError(plan.ReasonRateLimited, nil)
 	case strings.Contains(msg, "not supported"), strings.Contains(msg, "unsupported"):
@@ -219,6 +418,27 @@ func classifyCommandError(stderr []byte) error {
 	default:
 		return plan.NewError(plan.ReasonSourceUnreadable, nil)
 	}
+}
+
+// classifyAuthOrNetwork recognises login and connectivity wording shared by
+// command stderr and structured status errors.
+func classifyAuthOrNetwork(lower string) (plan.Reason, bool) {
+	for _, keyword := range []string{
+		"authentication", "log in", "login", "unauthorized", "sign in", "not authenticated", "browser",
+	} {
+		if strings.Contains(lower, keyword) {
+			return plan.ReasonUnauthorized, true
+		}
+	}
+	for _, keyword := range []string{
+		"timeout", "timed out", "connection refused", "no such host", "eof", "network",
+		"proxy", "tls", "dial tcp", "unreachable",
+	} {
+		if strings.Contains(lower, keyword) {
+			return plan.ReasonNetwork, true
+		}
+	}
+	return "", false
 }
 
 // cliEnvelope is the JSON shape of `agy -p /usage --output-format json`.
@@ -275,10 +495,11 @@ func parseUsageOutput(raw []byte) (*summaryReply, error) {
 
 func classifyStatusError(msg string) error {
 	lower := strings.ToLower(msg)
+	if reason, ok := classifyAuthOrNetwork(lower); ok {
+		return plan.NewError(reason, nil)
+	}
 	switch {
-	case strings.Contains(lower, "authentication"), strings.Contains(lower, "login"):
-		return plan.NewError(plan.ReasonNoCredentials, nil)
-	case strings.Contains(lower, "rate limit"):
+	case strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"):
 		return plan.NewError(plan.ReasonRateLimited, nil)
 	case strings.Contains(lower, "unsupported"):
 		return plan.NewError(plan.ReasonUnsupported, nil)

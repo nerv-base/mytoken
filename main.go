@@ -118,7 +118,14 @@ func main() {
 	// Checks github.com for a new version once a day; builds that cannot
 	// replace themselves, such as development builds and the Debian
 	// package, never check.
-	mygo.Use(updater.Plugin)
+	//
+	// Call Setup directly instead of mygo.Use(updater.Plugin): updater.Plugin
+	// is a native UI plugin with no Service, while mygo.Use statically
+	// references mygo.bind -> reflect.Value.Method (<ReflectMethod>), which
+	// disables the linker's whole-program method pruning and adds several MB.
+	if err := updater.Plugin.Setup(); err != nil {
+		panic(err)
+	}
 
 	open := app.Open
 	if demoBuild {

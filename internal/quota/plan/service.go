@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -101,14 +102,15 @@ type Service struct {
 	onChange  atomic.Pointer[func([]Snapshot)]
 	tick      time.Duration
 
-	mu      sync.Mutex
-	snaps   map[string]Snapshot
-	status  map[string]*Status
-	backoff map[string]time.Duration
-	next    map[string]time.Time
-	history map[string]*BalanceHistory
-	started bool
-	closed  bool
+	mu        sync.Mutex
+	snaps     map[string]Snapshot
+	status    map[string]*Status
+	backoff   map[string]time.Duration
+	next      map[string]time.Time
+	history   map[string]*BalanceHistory
+	signedOut map[string]bool
+	started   bool
+	closed    bool
 
 	wake chan struct{}
 	stop chan struct{}
@@ -173,6 +175,7 @@ func NewService(opts Options) (*Service, error) {
 		backoff:   make(map[string]time.Duration, len(opts.Providers)),
 		next:      make(map[string]time.Time, len(opts.Providers)),
 		history:   make(map[string]*BalanceHistory, len(opts.Providers)),
+		signedOut: make(map[string]bool, len(opts.Providers)),
 		wake:      make(chan struct{}, 1),
 		stop:      make(chan struct{}),
 		done:      make(chan struct{}),
@@ -342,6 +345,110 @@ func (s *Service) Statuses() []Status {
 	return out
 }
 
+// AuthAccounts returns every provider that supports a sign-in flow, in
+// provider order. A provider whose last attempt was rejected because of its
+// login is reported as signed out, so the interface offers signing in again.
+func (s *Service) AuthAccounts(ctx context.Context) []AuthAccount {
+	s.mu.Lock()
+	reasons := make(map[string]Reason, len(s.status))
+	for id, st := range s.status {
+		reasons[id] = st.Reason
+	}
+	signedOut := make(map[string]bool, len(s.signedOut))
+	for id, v := range s.signedOut {
+		signedOut[id] = v
+	}
+	s.mu.Unlock()
+
+	var out []AuthAccount
+	for _, p := range s.providers {
+		ap, ok := p.(AuthProvider)
+		if !ok || !ap.CanSignIn(ctx) {
+			continue
+		}
+		signedIn := ap.SignedIn(ctx)
+		if signedOut[p.ID()] {
+			signedIn = false
+		}
+		switch reasons[p.ID()] {
+		case ReasonUnauthorized, ReasonForbidden, ReasonTokenExpired, ReasonNoCredentials:
+			signedIn = false
+		}
+		out = append(out, AuthAccount{
+			Provider:    p.ID(),
+			DisplayName: p.DisplayName(),
+			SignedIn:    signedIn,
+			Account:     ap.AccountLabel(),
+		})
+	}
+	return out
+}
+
+// authProvider finds the registered provider with id that supports sign-in.
+func (s *Service) authProvider(id string) (AuthProvider, error) {
+	for _, p := range s.providers {
+		if p.ID() != id {
+			continue
+		}
+		ap, ok := p.(AuthProvider)
+		if !ok {
+			return nil, fmt.Errorf("plan: provider %q does not support sign-in", id)
+		}
+		return ap, nil
+	}
+	return nil, fmt.Errorf("plan: unknown provider %q", id)
+}
+
+// Login runs the provider's interactive sign-in flow and immediately fetches
+// its quota. The caller is responsible for triggering this only from a user
+// action.
+func (s *Service) Login(ctx context.Context, id string) error {
+	ap, err := s.authProvider(id)
+	if err != nil {
+		return err
+	}
+	if err := ap.Login(ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.signedOut, id)
+	delete(s.backoff, id)
+	delete(s.next, id)
+	s.mu.Unlock()
+	s.fetchOne(ctx, ap, true)
+	s.notify()
+	return nil
+}
+
+// Logout signs the provider's tool out and forgets everything cached for it:
+// the snapshot, its backoff, and its persisted copy.
+func (s *Service) Logout(ctx context.Context, id string) error {
+	ap, err := s.authProvider(id)
+	if err != nil {
+		return err
+	}
+	if err := ap.Logout(ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.snaps, id)
+	delete(s.backoff, id)
+	s.signedOut[id] = true
+	next := s.now().Add(s.intervalFor(id))
+	s.next[id] = next
+	if st, ok := s.status[id]; ok {
+		st.Detected = false
+		st.Reason = ReasonNoCredentials
+		st.Attempts = 0
+		st.FetchedAt = time.Time{}
+		st.NextAttempt = next
+	}
+	s.mu.Unlock()
+	s.persistRaw(SnapshotKey(id), nil)
+	s.notify()
+	return nil
+}
+
 func (s *Service) loop() {
 	defer close(s.done)
 	ticker := time.NewTicker(s.tick)
@@ -374,6 +481,15 @@ func (s *Service) fetchOne(ctx context.Context, p Provider, force bool) {
 
 	s.mu.Lock()
 	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if !force && s.signedOut[id] {
+		st := s.status[id]
+		st.Detected = false
+		st.Reason = ReasonNoCredentials
+		st.NextAttempt = now.Add(s.intervalFor(id))
+		s.next[id] = st.NextAttempt
 		s.mu.Unlock()
 		return
 	}
@@ -443,6 +559,7 @@ func (s *Service) succeed(id string, attempted time.Time, snap Snapshot) {
 	st.Attempts = 0
 	st.FetchedAt = snap.FetchedAt
 	delete(s.backoff, id)
+	delete(s.signedOut, id)
 	s.mu.Unlock()
 
 	s.persist(snap)
@@ -470,12 +587,17 @@ func (s *Service) fail(id string, attempted time.Time, err error) {
 	}
 	s.backoff[id] = delay
 	st := s.status[id]
+	prevReason, prevDetected := st.Reason, st.Detected
 	st.Detected = true
 	st.LastAttempt = attempted
 	st.Reason = reason
 	st.Attempts++
 	st.NextAttempt = attempted.Add(delay)
+	changed := st.Reason != prevReason || st.Detected != prevDetected
 	s.mu.Unlock()
+	if changed {
+		s.notify()
+	}
 }
 
 // persist writes the snapshot back to the settings store; failure to persist is

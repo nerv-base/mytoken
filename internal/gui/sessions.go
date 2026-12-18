@@ -10,7 +10,7 @@ import (
 	"github.com/nerv-base/mytoken/internal/query"
 )
 
-const sessionListWidth = 384
+const sessionListWidth = 404
 
 var (
 	// listRowStyle gives list rows rounded corners and a subtle hover wash;
@@ -66,29 +66,50 @@ func (a *App) sessionsPage() {
 	})
 }
 
-// sessionFilters is the order switch and the tool picker under the search.
+// sessionFilters is the order switch, the count and the tool picker under
+// the search, with a line saying what the chosen order means.
 func (a *App) sessionFilters() {
-	ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
-		pills("ss-sort", a.ssSort, false, func(int) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+		pills("ss-sort", a.ssSort, true, func(int) {
 			a.ssSel.Set("")
 			a.loadSessions()
-		}, tr("sortRecent"), tr("sortCost"))
-		ui.Spacer()
-		toolKeys := ui.NewMemoFunc(func() []string {
-			keys := []string{""}
-			for _, h := range a.ss.Get().tools {
-				keys = append(keys, string(h))
+		}, tr("sortRecent"), tr("sortTokens"), tr("sortCost"))
+		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+			caption(func() string { return a.sessionCount() }).Style(s.FontSize(11))
+			ui.Spacer()
+			toolKeys := ui.NewMemoFunc(func() []string {
+				keys := []string{""}
+				for _, h := range a.ss.Get().tools {
+					keys = append(keys, string(h))
+				}
+				return keys
+			}, nil)
+			name := func(k string) string {
+				if k == "" {
+					return tr("allTools")
+				}
+				return model.Harness(k).DisplayName()
 			}
-			return keys
-		}, nil)
-		name := func(k string) string {
-			if k == "" {
-				return tr("allTools")
-			}
-			return model.Harness(k).DisplayName()
-		}
-		choiceSelectDyn("", toolKeys, name, a.ssTool, 156, nil)
+			choiceSelectDyn("", toolKeys, name, a.ssTool, 156, nil)
+		})
+		ui.Show(func() bool { return a.ssSort.Get() == 1 }, func() {
+			caption(tr("sessionsSortNoteTokens")).Style(s.FontSize(11), s.MaxLines(2))
+		})
+		ui.Show(func() bool { return a.ssSort.Get() == 2 }, func() {
+			caption(tr("sessionsSortNoteCost")).Style(s.FontSize(11), s.MaxLines(2))
+		})
 	})
+}
+
+// sessionListItem is a list row with what its layout depends on: where it
+// ranks, which order the list is in and the peaks the bars scale to. The
+// order is part of the item, so a row is made anew when it changes.
+type sessionListItem struct {
+	row       query.SessionRow
+	rank      int
+	sort      int
+	maxCost   float64
+	maxTokens int64
 }
 
 // rangeChanged reloads what the shared range governs.
@@ -101,52 +122,83 @@ func (a *App) rangeChanged() {
 func (a *App) sessionList() {
 	errorBanner(func() string { return a.ss.Get().err })
 	ui.Show(func() bool { return a.ss.Get().ready }, func() {
-		caption(func() string { return a.sessionCount() }).Style(s.FontSize(11))
-		shownRows := ui.NewMemoFunc(func() []query.SessionRow {
+		shownRows := ui.NewMemoFunc(func() []sessionListItem {
 			sr := a.ss.Get()
-			out := make([]query.SessionRow, len(sr.shown))
+			sort := sr.sort
+			out := make([]sessionListItem, len(sr.shown))
 			for i, idx := range sr.shown {
-				out[i] = sr.rows[idx]
+				out[i] = sessionListItem{
+					row:       sr.rows[idx],
+					rank:      i + 1,
+					sort:      sort,
+					maxCost:   sr.maxCost,
+					maxTokens: sr.maxTokens,
+				}
 			}
 			return out
 		}, nil)
 		ui.Show(func() bool { return len(shownRows.Get()) > 0 }, func() {
-			ui.List(shownRows, func(r query.SessionRow) string {
-				return sessionKey(r.Harness, r.SessionID)
-			}, func(r query.SessionRow, _ ui.ListRow) {
+			ui.List(shownRows, func(it sessionListItem) string {
+				// The key is what Select holds, so it stays the session's
+				// own key; the order travels in the item, which changes
+				// under the key and has the row made anew for it.
+				return sessionKey(it.row.Harness, it.row.SessionID)
+			}, func(it sessionListItem, _ ui.ListRow) {
+				r := it.row
 				now := a.now()
-				ui.Row().Style(s.Gap(10), s.Padding(9, 10), s.Align(s.Center)).Children(func() {
-					toolBadge(r.Harness, 26)
-					ui.Column().Style(s.Gap(3), s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
-						ui.Text(sessionTitle(r)).Style(s.FontSize(13), s.FontWeight(s.Weight(560)), s.TextColor(colInk), s.SingleLine(true), s.Ellipsis("…"))
-						live := isLive(now, r)
-						sub := fmtAgo(now, r.UpdatedAt)
-						if live {
-							sub = tr("running")
+				ranked := it.sort == 1 || it.sort == 2
+				ui.Column().Style(s.Gap(7), s.Padding(9, 10)).Children(func() {
+					ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
+						if ranked {
+							rankBadge(it.rank, 22, 6)
 						}
-						if p := projectName(r.Project); p != "" {
-							sub = p + " · " + sub
-						}
-						ui.Row().Style(s.Gap(5), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+						toolBadge(r.Harness, 26)
+						ui.Column().Style(s.Gap(3), s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+							ui.Text(sessionTitle(r)).Style(s.FontSize(13), s.FontWeight(s.Weight(560)), s.TextColor(colInk), s.SingleLine(true), s.Ellipsis("…"))
+							live := isLive(now, r)
+							sub := fmtAgo(now, r.UpdatedAt)
 							if live {
-								liveDot()
+								sub = tr("running")
 							}
-							caption(sub).Style(s.FontSize(11), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
+							if p := projectName(r.Project); p != "" {
+								sub = p + " · " + sub
+							}
+							ui.Row().Style(s.Gap(5), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+								if live {
+									liveDot()
+								}
+								caption(sub).Style(s.FontSize(11), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
+							})
+						})
+						// The leading figure is what the list is ordered by.
+						ui.Column().Style(s.Gap(3), s.Align(s.End), s.NoShrink(true)).Children(func() {
+							if it.sort == 1 {
+								ui.Text(fmtTokens(shown(r.Tokens))).Style(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(colInk), tabularStyle, s.NoWrap(true))
+								caption(func() string {
+									return costTextMoney(curSig.Get(), r.CostUSD, r.Unpriced, r.Requests)
+								}).Style(s.FontSize(11), tabularStyle, s.NoWrap(true))
+							} else {
+								ui.Text(func() string {
+									return costTextMoney(curSig.Get(), r.CostUSD, r.Unpriced, r.Requests)
+								}).Style(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(colInk), tabularStyle, s.NoWrap(true))
+								caption(fmtTokens(shown(r.Tokens))).Style(s.FontSize(11), tabularStyle, s.NoWrap(true))
+							}
 						})
 					})
-					ui.Column().Style(s.Gap(3), s.Align(s.End), s.NoShrink(true)).Children(func() {
-						ui.Text(func() string {
-							return costTextMoney(curSig.Get(), r.CostUSD, r.Unpriced, r.Requests)
-						}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colInk), tabularStyle, s.NoWrap(true))
-						caption(fmtTokens(shown(r.Tokens))).Style(s.FontSize(11), tabularStyle, s.NoWrap(true))
-					})
+					if ranked {
+						if it.sort == 1 {
+							bar(frac(float64(shown(r.Tokens)), float64(it.maxTokens)), harnessColor(r.Harness), 4)
+						} else {
+							bar(frac(r.CostUSD, it.maxCost), harnessColor(r.Harness), 4)
+						}
+					}
 				})
 			}).
 				Select(a.ssSel).
 				SelectionColor(colSelected).
 				SelectionTextColor(colInk).
 				RowStyle(listRowStyle).
-				RowLabel(sessionTitle).
+				RowLabel(func(it sessionListItem) string { return sessionTitle(it.row) }).
 				Label(tr("sessions")).
 				Style(s.Grow(1), s.Basis(0), s.Width(s.Fill))
 		}, func() {
@@ -163,7 +215,12 @@ func (a *App) sessionCount() string {
 		return trf("sessionsMatch", len(sr.shown), len(sr.rows))
 	}
 	if sr.total > len(sr.rows) {
-		return trf("sessionsNewest", len(sr.rows), sr.total)
+		if sr.sort == 0 {
+			return trf("sessionsNewest", len(sr.rows), sr.total)
+		}
+		// The string names the top N only: the total would be an extra
+		// argument it has no placeholder for.
+		return trf("sessionsTopN", len(sr.rows))
 	}
 	return trn("sessionsCount", sr.total)
 }
@@ -215,7 +272,6 @@ func (a *App) sessionPane() {
 		}
 		r := d.row
 		now := a.now()
-		c := curSig.Get()
 		ui.ScrollView().Style(s.Grow(1), s.Basis(0), s.Width(s.Fill)).Children(func() {
 			ui.Column().Style(s.Padding(0, 28, 28, 24), s.Gap(16), s.MaxWidth(1240), s.Width(s.Fill), s.AlignSelf(s.Center)).Children(func() {
 				ui.Row().Style(s.Gap(12), s.Align(s.Center)).Children(func() {
@@ -249,22 +305,46 @@ func (a *App) sessionPane() {
 					emptyState(tr("loading"), "")
 					return
 				}
-				if len(d.events) > 1 {
-					a.sessionChart(d, c)
-				}
-				if len(r.Breakdown) > 0 {
-					el, _ := rcard(0, false)
-					el.Children(func() {
-						cardTitle(tr("byModel"), nil)
-						for i, b := range r.Breakdown {
-							label := b.Model
-							if b.Provider != "" {
-								label += "  ·  " + b.Provider
+				// The chart and the model shares follow the metric switch:
+				// API cost or tokens, whichever the reader wants to see.
+				ui.Dynamic(func() {
+					metric := a.sdMetric.Get()
+					cur := curSig.Get()
+					hasChart := len(d.events) > 1
+					if hasChart {
+						a.sessionChart(d, cur, metric)
+					}
+					if len(r.Breakdown) > 0 {
+						el, _ := rcard(0, false)
+						el.Children(func() {
+							cardTitle(tr("byModel"), func() {
+								if !hasChart {
+									pills("sd-metric", a.sdMetric, false, nil, tr("metricCost"), tr("metricTokens"))
+								}
+							})
+							models := d.breakdownByCost
+							if metric == 1 {
+								models = d.breakdownByTokens
 							}
-							shareRow(nil, label, costTextMoney(c, b.CostUSD, b.Unpriced, b.Requests), fmtTokens(shown(b.Tokens)), frac(b.CostUSD, r.CostUSD), seriesAt(i))
-						}
-					})
-				}
+							if len(models) == 0 {
+								models = r.Breakdown
+							}
+							for i, b := range models {
+								label := b.Model
+								if b.Provider != "" {
+									label += "  ·  " + b.Provider
+								}
+								cost := costTextMoney(cur, b.CostUSD, b.Unpriced, b.Requests)
+								tokens := fmtTokens(shown(b.Tokens))
+								if metric == 1 {
+									shareRow(nil, label, tokens, cost, frac(float64(shown(b.Tokens)), float64(shown(r.Tokens))), seriesAt(i))
+								} else {
+									shareRow(nil, label, cost, tokens, frac(b.CostUSD, r.CostUSD), seriesAt(i))
+								}
+							}
+						})
+					}
+				})
 				if len(d.children) > 0 {
 					el, _ := rcard(1, false)
 					el.Children(func() {
@@ -287,22 +367,35 @@ func (a *App) sessionPane() {
 	})
 }
 
-// sessionChart is the session's running cost over its requests.
-func (a *App) sessionChart(d sessionDetail, cur displayCurrency) {
+// sessionChart is the session's running cost (metric 0) or running tokens
+// (metric 1) over its requests.
+func (a *App) sessionChart(d sessionDetail, cur displayCurrency, metric int) {
 	n := len(d.events)
 	xs := make([]float64, n)
 	t0 := d.events[0].Timestamp
 	for i, e := range d.events {
 		xs[i] = e.Timestamp.Sub(t0).Seconds()
 	}
-	hi := d.cum[n-1]
+	// vals is what the step line plots; tokens only when they line up with
+	// the events, or a stale detail would draw against the wrong requests.
+	vals, col, title := d.cum, colAccent, tr("costOverTime")
+	format := func(v float64) string { return fmtMoneyShort(cur, v) }
+	if metric == 1 && len(d.cumTokens) == n {
+		vals = make([]float64, n)
+		for i, t := range d.cumTokens {
+			vals[i] = float64(t)
+		}
+		col, title = colAccent2, tr("tokensOverTime")
+		format = func(v float64) string { return fmtTokens(int64(v)) }
+	}
+	hi := vals[n-1]
 	if hi <= 0 {
 		hi = 1
 	}
 	span := max(xs[n-1], 1)
 	x := chart.NewLinear(0, span)
 	y := chart.NewLinear(0, hi).Nice(4)
-	y.Format = func(v float64) string { return fmtMoneyShort(cur, v) }
+	y.Format = format
 	yt := y.Ticks(4)
 	var xt []chart.Tick
 	for _, f := range []float64{0, 0.5, 1} {
@@ -310,7 +403,9 @@ func (a *App) sessionChart(d sessionDetail, cur displayCurrency) {
 	}
 	el, _ := rcard(2, false)
 	el.Children(func() {
-		cardTitle(tr("costOverTime"), nil)
+		cardTitle(title, func() {
+			pills("sd-metric", a.sdMetric, false, nil, tr("metricCost"), tr("metricTokens"))
+		})
 		chart.Plot(chart.Axes{Left: yt, Bottom: xt, Gap: 8, Label: func(_ chart.Side, t chart.Tick) {
 			ui.Text(t.Label).Style(s.NoWrap(true), s.FontSize(11), s.TextColor(colMuted), tabularStyle)
 		}}, func(area ui.Element) {
@@ -318,7 +413,7 @@ func (a *App) sessionChart(d sessionDetail, cur displayCurrency) {
 				for _, t := range yt {
 					p.Line(r.X, chart.Y(r, t.At), r.X+r.W, chart.Y(r, t.At), 1, colLine)
 				}
-				// A step line: the cost rises at each request.
+				// A step line: the total rises at each request.
 				path := &ui.Path{}
 				fill := &ui.Path{}
 				px := func(i int) float32 { return chart.X(r, x.At(xs[i])) }
@@ -328,17 +423,17 @@ func (a *App) sessionChart(d sessionDetail, cur displayCurrency) {
 				prev := 0.0
 				for i := range xs {
 					path.LineTo(px(i), py(prev))
-					path.LineTo(px(i), py(d.cum[i]))
+					path.LineTo(px(i), py(vals[i]))
 					fill.LineTo(px(i), py(prev))
-					fill.LineTo(px(i), py(d.cum[i]))
-					prev = d.cum[i]
+					fill.LineTo(px(i), py(vals[i]))
+					prev = vals[i]
 				}
 				fill.LineTo(px(n-1), py(0))
 				fill.Close()
-				p.FillPathGradient(fill, ui.LinearGradient{From: colAccent.Alpha(0.22), To: colAccent.Alpha(0.02), Angle: 180})
-				p.StrokePath(path, 2, colAccent)
+				p.FillPathGradient(fill, ui.LinearGradient{From: col.Alpha(0.22), To: col.Alpha(0.02), Angle: 180})
+				p.StrokePath(path, 2, col)
 			})
-		}).Label(tr("costOverTime")).Style(s.Height(164))
+		}).Label(title).Style(s.Height(164))
 	})
 }
 

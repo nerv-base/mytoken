@@ -1,7 +1,7 @@
 # AGENTS.md
 
 MyToken!!!!! is a local, read-only spend and plan-quota dashboard for AI coding tools. Go 1.27,
-native UI via MyGo v1.0.0-beta.6, no cgo. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before
+native UI via MyGo v1.0.0-beta.14, no cgo. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before
 changing the data layer.
 
 ## Commands

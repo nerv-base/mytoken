@@ -11,6 +11,8 @@ import (
 
 	"github.com/nerv-base/mytoken/internal/model"
 	"github.com/nerv-base/mytoken/internal/query"
+	"github.com/nerv-base/mytoken/internal/quota/antigravity"
+	"github.com/nerv-base/mytoken/internal/quota/plan"
 )
 
 // overview is what the Overview page and the tray show.
@@ -30,9 +32,11 @@ type overview struct {
 	tools []model.Harness
 
 	// per chart range (7, 30, 90 days)
-	totals  [3]query.Totals
-	byTool  [3][]query.Bucket
-	byModel [3][]query.Bucket
+	totals        [3]query.Totals
+	byTool        [3][]query.Bucket
+	byModel       [3][]query.Bucket
+	byToolTokens  [3][]query.Bucket
+	byModelTokens [3][]query.Bucket
 
 	// monthCum is this month's cumulative cost by day up to today;
 	// lastCum last month's, every day of it. monthTools splits this month
@@ -326,6 +330,10 @@ func computeOverview(ctx context.Context, q Query, now time.Time, recent *recent
 		ov.byModel[k] = flatten(models)
 		byCost(ov.byTool[k])
 		byCost(ov.byModel[k])
+		ov.byToolTokens[k] = append([]query.Bucket(nil), ov.byTool[k]...)
+		ov.byModelTokens[k] = append([]query.Bucket(nil), ov.byModel[k]...)
+		byTokens(ov.byToolTokens[k])
+		byTokens(ov.byModelTokens[k])
 	}
 	return ov, active, nil
 }
@@ -345,6 +353,20 @@ func byCost(b []query.Bucket) {
 			return b[i].CostUSD > b[j].CostUSD
 		}
 		return b[i].Tokens.Total() > b[j].Tokens.Total()
+	})
+}
+
+// byTokens orders buckets by total tokens, then cost, then key.
+func byTokens(b []query.Bucket) {
+	sort.SliceStable(b, func(i, j int) bool {
+		ti, tj := b[i].Tokens.Total(), b[j].Tokens.Total()
+		if ti != tj {
+			return ti > tj
+		}
+		if b[i].CostUSD != b[j].CostUSD {
+			return b[i].CostUSD > b[j].CostUSD
+		}
+		return b[i].Key < b[j].Key
 	})
 }
 
@@ -588,11 +610,13 @@ func (a *App) rangeFilter(i int) query.Filter {
 
 // ranking is the Ranking page's data.
 type ranking struct {
-	ready     bool
-	err       string
-	forRange  int
-	dims      [3][]query.Bucket // tool, model, provider
-	totalCost float64
+	ready        bool
+	err          string
+	forRange     int
+	dims         [3][]query.Bucket // tool, model, provider, by cost
+	dimsByTokens [3][]query.Bucket // tool, model, provider, by tokens
+	totalCost    float64
+	totalTokens  int64
 	// year holds a year of days, oldest first, for the heat map.
 	year         []query.Point
 	streak, best int
@@ -665,6 +689,7 @@ func computeRanking(ctx context.Context, q Query, f query.Filter, now time.Time)
 			add(dims[1], r.Model, r.Model, r)
 			add(dims[2], r.Provider, r.Provider, r)
 			rk.totalCost += r.CostUSD
+			rk.totalTokens += r.Tokens.Total()
 		}
 		if r.Day.Before(from) {
 			continue
@@ -681,6 +706,8 @@ func computeRanking(ctx context.Context, q Query, f query.Filter, now time.Time)
 	for k := range dims {
 		rk.dims[k] = flatten(dims[k])
 		byCost(rk.dims[k])
+		rk.dimsByTokens[k] = flatten(dims[k])
+		byTokens(rk.dimsByTokens[k])
 	}
 	rk.year = dense(from, today, pts)
 	rk.streak, rk.best, rk.activeDays, rk.topDay = streaks(rk.year)
@@ -830,13 +857,18 @@ type sessions struct {
 	ready    bool
 	err      string
 	forRange int
-	rows     []query.SessionRow
-	total    int
+	// sort is the sort mode rows were read with (0 newest, 1 tokens, 2 cost).
+	sort  int
+	rows  []query.SessionRow
+	total int
 	// shown indexes rows by the search, as typed when it was computed.
 	shown []int
 	query string
 	// tools lists the tools present in rows, first seen first.
 	tools []model.Harness
+	// maxCost and maxTokens are the peaks among shown rows, for bar scaling.
+	maxCost   float64
+	maxTokens int64
 }
 
 // sessionLimit bounds the rows the list holds; the newest come first.
@@ -849,8 +881,12 @@ func (a *App) loadSessions() {
 	}
 	r := a.rangeSel.Peek()
 	f := a.rangeFilter(r)
+	sortMode := a.ssSort.Peek()
 	order := query.SortRecent
-	if a.ssSort.Peek() == 1 {
+	switch sortMode {
+	case 1:
+		order = query.SortTokens
+	case 2:
 		order = query.SortCost
 	}
 	a.run(&a.ssJob, func(ctx context.Context) func() {
@@ -862,7 +898,7 @@ func (a *App) loadSessions() {
 				a.ss.Set(cur)
 				return
 			}
-			s := sessions{ready: true, forRange: r, rows: rows, total: total}
+			s := sessions{ready: true, forRange: r, sort: sortMode, rows: rows, total: total}
 			applySessionFilter(&s, a.ssQuery.Peek(), a.ssTool.Peek())
 			a.ss.Set(s)
 		}
@@ -882,6 +918,8 @@ func applySessionFilter(s *sessions, queryStr, tool string) {
 	terms := strings.Fields(strings.ToLower(queryStr))
 	tools := make([]model.Harness, 0, 8)
 	seen := map[model.Harness]bool{}
+	var maxCost float64
+	var maxTokens int64
 	for i, r := range s.rows {
 		if !seen[r.Harness] {
 			seen[r.Harness] = true
@@ -892,10 +930,14 @@ func applySessionFilter(s *sessions, queryStr, tool string) {
 		}
 		if len(terms) == 0 || matches(r, terms) {
 			shown = append(shown, i)
+			maxCost = max(maxCost, r.CostUSD)
+			maxTokens = max(maxTokens, r.Tokens.Total())
 		}
 	}
 	s.shown = shown
 	s.tools = tools
+	s.maxCost = maxCost
+	s.maxTokens = maxTokens
 }
 
 func matches(r query.SessionRow, terms []string) bool {
@@ -919,10 +961,15 @@ type sessionDetail struct {
 	row      query.SessionRow
 	children []query.SessionRow
 	events   []query.AttributedEvent
-	// cum is the running cost after each event; span the time from the
-	// first request to the last.
-	cum  []float64
-	span time.Duration
+	// cum is the running cost after each event and cumTokens the running
+	// tokens; span is the time from the first request to the last.
+	cum       []float64
+	cumTokens []int64
+	span      time.Duration
+	// breakdownByCost and breakdownByTokens are the row's model breakdown
+	// pre-sorted for the two metric choices.
+	breakdownByCost   []query.ProviderModel
+	breakdownByTokens []query.ProviderModel
 }
 
 func sessionKey(h model.Harness, id string) string { return string(h) + "\x00" + id }
@@ -933,6 +980,12 @@ func (a *App) openSession(r query.SessionRow) {
 		return
 	}
 	a.sd.Set(sessionDetail{key: key, row: r})
+	switch a.ssSort.Peek() {
+	case 1:
+		a.sdMetric.Set(1)
+	case 2:
+		a.sdMetric.Set(0)
+	}
 	a.loadSessionDetail()
 }
 
@@ -950,18 +1003,170 @@ func (a *App) loadSessionDetail() {
 			d.err = err.Error()
 		}
 		var c float64
+		var tok int64
 		d.cum = make([]float64, len(events))
+		d.cumTokens = make([]int64, len(events))
 		for i, e := range events {
 			c += e.Cost
 			d.cum[i] = c
+			tok += e.Tokens.Total()
+			d.cumTokens[i] = tok
 		}
 		if n := len(events); n > 1 {
 			d.span = events[n-1].Timestamp.Sub(events[0].Timestamp)
 		}
+		d.breakdownByCost = append([]query.ProviderModel(nil), row.Breakdown...)
+		d.breakdownByTokens = append([]query.ProviderModel(nil), row.Breakdown...)
+		sortModelsByCost(d.breakdownByCost)
+		sortModelsByTokens(d.breakdownByTokens)
 		return func() {
 			if a.sd.Peek().key == key {
 				a.sd.Set(d)
 			}
 		}
 	})
+}
+
+func sortModelsByCost(b []query.ProviderModel) {
+	sort.SliceStable(b, func(i, j int) bool {
+		if b[i].CostUSD != b[j].CostUSD {
+			return b[i].CostUSD > b[j].CostUSD
+		}
+		if ti, tj := b[i].Tokens.Total(), b[j].Tokens.Total(); ti != tj {
+			return ti > tj
+		}
+		return b[i].Model < b[j].Model
+	})
+}
+
+func sortModelsByTokens(b []query.ProviderModel) {
+	sort.SliceStable(b, func(i, j int) bool {
+		if ti, tj := b[i].Tokens.Total(), b[j].Tokens.Total(); ti != tj {
+			return ti > tj
+		}
+		if b[i].CostUSD != b[j].CostUSD {
+			return b[i].CostUSD > b[j].CostUSD
+		}
+		return b[i].Model < b[j].Model
+	})
+}
+
+// refreshQuotaAuth reloads the providers that offer a sign-in flow. It runs
+// off the UI thread like every other load.
+func (a *App) refreshQuotaAuth() {
+	qa := a.d.QuotaAuth
+	if qa == nil {
+		a.quotaAuth.Set(nil)
+		return
+	}
+	a.run(&a.quotaAuthJob, func(ctx context.Context) func() {
+		accounts := qa.Accounts(ctx)
+		return func() {
+			a.quotaAuth.Set(accounts)
+		}
+	})
+}
+
+// quotaAuthLoginTimeout bounds one interactive sign-in.
+const quotaAuthLoginTimeout = 3 * time.Minute
+
+// startQuotaLogin runs a provider's interactive sign-in flow, single-flight.
+// The process may open the browser; the user started it.
+func (a *App) startQuotaLogin(id string) {
+	qa := a.d.QuotaAuth
+	if qa == nil || id == "" {
+		return
+	}
+	if a.quotaAuthBusy.Peek() != "" || a.quotaAuthCancel != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, quotaAuthLoginTimeout)
+	a.quotaAuthCancel = cancel
+	a.quotaAuthBusy.Set(id)
+	a.quotaAuthErr.Set("")
+	go func() {
+		err := qa.Login(ctx, id)
+		ctxErr := ctx.Err()
+		cancel()
+		a.post(func() {
+			if a.stopped {
+				return
+			}
+			a.quotaAuthCancel = nil
+			a.quotaAuthBusy.Set("")
+			if key := quotaAuthErrorKey(err, ctxErr, "quotaAuthFailed"); key != "" {
+				a.quotaAuthErr.Set(tr(key))
+			}
+			if a.d.Quotas != nil {
+				a.quotas.Set(a.d.Quotas())
+			}
+			a.refreshQuotaAuth()
+			a.updateTray()
+		})
+	}()
+}
+
+// cancelQuotaLogin cancels a sign-in in progress; the cancelled attempt is
+// silent rather than reported as a failure.
+func (a *App) cancelQuotaLogin() {
+	if a.quotaAuthCancel != nil {
+		a.quotaAuthCancel()
+	}
+}
+
+// logoutQuota signs a provider's tool out and refreshes the quota cards.
+func (a *App) logoutQuota(id string) {
+	qa := a.d.QuotaAuth
+	if qa == nil || id == "" {
+		return
+	}
+	if a.quotaAuthBusy.Peek() != "" || a.quotaAuthCancel != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
+	a.quotaAuthCancel = cancel
+	a.quotaAuthBusy.Set(id)
+	a.quotaAuthErr.Set("")
+	go func() {
+		err := qa.Logout(ctx, id)
+		ctxErr := ctx.Err()
+		cancel()
+		a.post(func() {
+			if a.stopped {
+				return
+			}
+			a.quotaAuthCancel = nil
+			a.quotaAuthBusy.Set("")
+			if key := quotaAuthErrorKey(err, ctxErr, "quotaSignOutFailed"); key != "" {
+				a.quotaAuthErr.Set(tr(key))
+			}
+			if a.d.Quotas != nil {
+				a.quotas.Set(a.d.Quotas())
+			}
+			a.refreshQuotaAuth()
+			a.updateTray()
+		})
+	}()
+}
+
+// quotaAuthErrorKey maps an auth error to its interface message key, using
+// fallback for other failures; "" means the attempt was cancelled and stays
+// silent.
+func quotaAuthErrorKey(err, ctxErr error, fallback string) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(ctxErr, context.Canceled) {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctxErr, context.DeadlineExceeded) {
+		return "quotaAuthNetworkErr"
+	}
+	if errors.Is(err, antigravity.ErrLoginInProgress) {
+		return "quotaAuthBusy"
+	}
+	if errors.Is(err, antigravity.ErrNetworkUnreachable) || plan.IsReason(err, plan.ReasonNetwork) {
+		return "quotaAuthNetworkErr"
+	}
+	return fallback
 }

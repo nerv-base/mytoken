@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,6 +91,80 @@ func Func(req *http.Request) (*url.URL, error) {
 		return envProxyFunc(req)
 	}
 	return selectProxy(currentSettings(), req.URL.Scheme, req.URL.Hostname()), nil
+}
+
+// EnvFor returns the proxy environment variables a child process should
+// inherit to reach target. When the process environment already configures a
+// proxy, nil is returned so the caller keeps the user's own settings. Otherwise
+// the operating system proxy for target is looked up and expressed as
+// HTTPS_PROXY/HTTP_PROXY (and ALL_PROXY for SOCKS) in both cases; when the
+// system lists bypass exceptions they are appended to NO_PROXY together with
+// loopback, which is never proxied.
+func EnvFor(target string) []string {
+	if envProxiesSet() {
+		return nil
+	}
+	u, err := url.Parse(target)
+	if err != nil || u.Host == "" {
+		return nil
+	}
+	proxy, err := Func(&http.Request{URL: u})
+	if err != nil || proxy == nil {
+		return nil
+	}
+	value := proxy.String()
+	env := []string{
+		"HTTPS_PROXY=" + value,
+		"HTTP_PROXY=" + value,
+		"https_proxy=" + value,
+		"http_proxy=" + value,
+	}
+	if strings.HasPrefix(strings.ToLower(proxy.Scheme), "socks") {
+		env = append(env, "ALL_PROXY="+value, "all_proxy="+value)
+	}
+	if exceptions := currentSettings().Exceptions; len(exceptions) > 0 {
+		noProxy := append([]string{"localhost", "127.0.0.1"}, exceptions...)
+		joined := strings.Join(noProxy, ",")
+		env = append(env, "NO_PROXY="+joined, "no_proxy="+joined)
+	}
+	return env
+}
+
+// MergeEnv merges overrides into base, replacing entries whose key matches
+// (case-insensitively on Windows, exactly elsewhere) so no key is repeated.
+func MergeEnv(base, overrides []string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	index := make(map[string]int, len(base)+len(overrides))
+	add := func(entry string) {
+		key := envKey(envName(entry))
+		if i, ok := index[key]; ok {
+			out[i] = entry
+			return
+		}
+		index[key] = len(out)
+		out = append(out, entry)
+	}
+	for _, entry := range base {
+		add(entry)
+	}
+	for _, entry := range overrides {
+		add(entry)
+	}
+	return out
+}
+
+func envName(entry string) string {
+	if i := strings.IndexByte(entry, '='); i >= 0 {
+		return entry[:i]
+	}
+	return entry
+}
+
+func envKey(key string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(key)
+	}
+	return key
 }
 
 // envProxiesSet reports whether the environment explicitly configures proxying
