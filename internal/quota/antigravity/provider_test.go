@@ -359,6 +359,70 @@ func TestFetchPreflightFailureSkipsCommand(t *testing.T) {
 	}
 }
 
+func TestFetchCallerCanceledInPreflight(t *testing.T) {
+	called := false
+	started := make(chan struct{})
+	transport := preflightTransport(func(r *http.Request) (*http.Response, error) {
+		close(started)
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	p := New(Options{
+		Home:     t.TempDir(),
+		LookPath: func(string) (string, error) { return "/opt/homebrew/bin/agy", nil },
+		Command: func(context.Context, string, ...string) ([]byte, []byte, error) {
+			called = true
+			return []byte(usageJSON), nil, nil
+		},
+		PreflightEndpoint: "https://example.invalid/.well-known/openid-configuration",
+		Transport:         transport,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Fetch(ctx)
+		done <- err
+	}()
+	<-started
+	cancel()
+	err := <-done
+	if !plan.IsReason(err, plan.ReasonCanceled) {
+		t.Fatalf("err = %v, want canceled", err)
+	}
+	if errors.Is(err, ErrNetworkUnreachable) {
+		t.Fatalf("err = %v, must not be reported as ErrNetworkUnreachable", err)
+	}
+	if called {
+		t.Fatal("command ran despite caller cancellation in preflight")
+	}
+}
+
+func TestFetchPreflightTimeoutIsNetworkUnreachable(t *testing.T) {
+	called := false
+	transport := preflightTransport(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	p := New(Options{
+		Home:     t.TempDir(),
+		LookPath: func(string) (string, error) { return "/opt/homebrew/bin/agy", nil },
+		Command: func(context.Context, string, ...string) ([]byte, []byte, error) {
+			called = true
+			return []byte(usageJSON), nil, nil
+		},
+		PreflightEndpoint: "https://example.invalid/.well-known/openid-configuration",
+		PreflightTimeout:  30 * time.Millisecond,
+		Transport:         transport,
+	})
+	_, err := p.Fetch(context.Background())
+	if !errors.Is(err, ErrNetworkUnreachable) || !plan.IsReason(err, plan.ReasonNetwork) {
+		t.Fatalf("err = %v, want ErrNetworkUnreachable/network", err)
+	}
+	if called {
+		t.Fatal("command ran despite preflight timeout")
+	}
+}
+
 func TestLoginPreflightFailureSkipsInteractive(t *testing.T) {
 	called := false
 	p := New(Options{
@@ -483,6 +547,42 @@ func TestLogoutCallsCLI(t *testing.T) {
 	})
 	if err := missing.Logout(context.Background()); err != nil {
 		t.Fatalf("Logout without binary: %v", err)
+	}
+}
+
+func TestLogoutHidesSignedInUntilLogin(t *testing.T) {
+	home := t.TempDir()
+	agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := New(Options{
+		Home:     home,
+		LookPath: func(string) (string, error) { return "/opt/homebrew/bin/agy", nil },
+		Command: func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+			if len(args) == 1 && args[0] == "logout" {
+				return nil, nil, nil
+			}
+			return []byte(usageJSON), nil, nil
+		},
+		InteractiveCommand: func(context.Context, string, ...string) ([]byte, []byte, error) {
+			return []byte(usageJSON), nil, nil
+		},
+	})
+	if !p.SignedIn(context.Background()) || !p.Detect(context.Background()) {
+		t.Fatal("Detect/SignedIn = false before logout, want true")
+	}
+	if err := p.Logout(context.Background()); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+	if p.Detect(context.Background()) || p.SignedIn(context.Background()) {
+		t.Fatal("Detect/SignedIn = true after logout with the data dir still present, want false")
+	}
+	if err := p.Login(context.Background()); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if !p.Detect(context.Background()) || !p.SignedIn(context.Background()) {
+		t.Fatal("Detect/SignedIn = false after login, want true")
 	}
 }
 

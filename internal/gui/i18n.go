@@ -148,6 +148,7 @@ var strs = map[string][2]string{
 	"quotaEmptyHint":      {"Sign in to a plan to see its quota.", "登录套餐账户后可在此查看额度。"},
 	"quotaAuthNetworkErr": {"Cannot reach the provider. Check your network or proxy and try again.", "无法连接到服务商，请检查网络或代理后重试。"},
 	"quotaAuthFailed":     {"Sign-in failed. Please try again.", "登录失败，请重试。"},
+	"quotaSignOutFailed":  {"Sign-out failed. Please try again.", "退出登录失败，请重试。"},
 	"quotaAuthBusy":       {"A sign-in is already in progress.", "已有登录正在进行中。"},
 
 	// Times

@@ -10,9 +10,10 @@ import (
 
 type fakeAuthProvider struct {
 	fakeProvider
-	canSignIn bool
-	signedIn  bool
-	account   string
+	canSignIn      bool
+	signedIn       bool
+	alwaysSignedIn bool
+	account        string
 
 	mu         sync.Mutex
 	logins     int
@@ -24,8 +25,12 @@ type fakeAuthProvider struct {
 }
 
 func (p *fakeAuthProvider) CanSignIn(context.Context) bool { return p.canSignIn }
-func (p *fakeAuthProvider) SignedIn(context.Context) bool  { return p.signedIn }
-func (p *fakeAuthProvider) AccountLabel() string           { return p.account }
+func (p *fakeAuthProvider) SignedIn(context.Context) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.alwaysSignedIn || p.signedIn
+}
+func (p *fakeAuthProvider) AccountLabel() string { return p.account }
 
 func (p *fakeAuthProvider) Login(context.Context) error {
 	p.mu.Lock()
@@ -48,7 +53,7 @@ func (p *fakeAuthProvider) Logout(context.Context) error {
 	p.mu.Lock()
 	p.logouts++
 	err := p.logoutErr
-	if err == nil {
+	if err == nil && !p.alwaysSignedIn {
 		p.signedIn = false
 	}
 	p.mu.Unlock()
@@ -194,7 +199,7 @@ func TestServiceLogoutClearsSnapshotAndStatus(t *testing.T) {
 		t.Fatalf("latest after logout = %+v", got)
 	}
 	st := svc.Statuses()[0]
-	if st.Detected || st.Reason != ReasonNone || st.Attempts != 0 || !st.FetchedAt.IsZero() {
+	if st.Detected || st.Reason != ReasonNoCredentials || st.Attempts != 0 || !st.FetchedAt.IsZero() || st.NextAttempt.IsZero() {
 		t.Fatalf("status after logout = %+v", st)
 	}
 	raw, ok := store.get(SnapshotKey("alpha"))
@@ -208,6 +213,72 @@ func TestServiceLogoutClearsSnapshotAndStatus(t *testing.T) {
 	p.logoutErr = errors.New("boom")
 	if err := svc.Logout(context.Background(), "alpha"); err == nil {
 		t.Fatal("Logout error swallowed")
+	}
+}
+
+func TestServiceLogoutHidesSignedInUntilLogin(t *testing.T) {
+	now := time.Date(2026, 10, 19, 10, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	p := &fakeAuthProvider{
+		fakeProvider:   fakeProvider{id: "alpha", detected: true},
+		canSignIn:      true,
+		signedIn:       true,
+		alwaysSignedIn: true,
+		afterLogin:     true,
+	}
+	svc, err := NewService(Options{
+		Providers: []Provider{p},
+		Store:     store,
+		Interval:  MinInterval,
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	ctx := context.Background()
+	svc.Refresh(ctx)
+	if got := svc.AuthAccounts(ctx); len(got) != 1 || !got[0].SignedIn {
+		t.Fatalf("AuthAccounts before logout = %+v, want SignedIn true", got)
+	}
+	if err := svc.Logout(ctx, "alpha"); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+	if got := svc.AuthAccounts(ctx); len(got) != 1 || got[0].SignedIn {
+		t.Fatalf("AuthAccounts after logout = %+v, want SignedIn false", got)
+	}
+	callsBefore, detBefore := p.stats()
+
+	// Even after the interval passes and while offline, a non-forced poll must
+	// not probe the provider or flip it back to signed in.
+	now = now.Add(2 * MinInterval)
+	svc.mu.Lock()
+	svc.offline = true
+	svc.mu.Unlock()
+	svc.pass(ctx, false)
+	if calls, det := p.stats(); calls != callsBefore || det != detBefore {
+		t.Fatalf("poll after logout probed provider: calls %d->%d det %d->%d", callsBefore, calls, detBefore, det)
+	}
+	if got := svc.AuthAccounts(ctx); len(got) != 1 || got[0].SignedIn {
+		t.Fatalf("AuthAccounts after poll = %+v, want SignedIn false", got)
+	}
+	st := svc.Statuses()[0]
+	if st.Reason != ReasonNoCredentials || st.Detected {
+		t.Fatalf("status after poll = %+v, want hidden no_credentials", st)
+	}
+
+	svc.mu.Lock()
+	svc.offline = false
+	svc.mu.Unlock()
+	if err := svc.Login(ctx, "alpha"); err != nil {
+		t.Fatalf("Login after logout: %v", err)
+	}
+	if got := svc.AuthAccounts(ctx); len(got) != 1 || !got[0].SignedIn {
+		t.Fatalf("AuthAccounts after login = %+v, want SignedIn true", got)
+	}
+	if got := svc.Latest(); len(got) != 1 {
+		t.Fatalf("latest after login = %+v, want one snapshot", got)
 	}
 }
 

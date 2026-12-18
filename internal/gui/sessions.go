@@ -124,7 +124,7 @@ func (a *App) sessionList() {
 	ui.Show(func() bool { return a.ss.Get().ready }, func() {
 		shownRows := ui.NewMemoFunc(func() []sessionListItem {
 			sr := a.ss.Get()
-			sort := a.ssSort.Get()
+			sort := sr.sort
 			out := make([]sessionListItem, len(sr.shown))
 			for i, idx := range sr.shown {
 				out[i] = sessionListItem{
@@ -215,7 +215,7 @@ func (a *App) sessionCount() string {
 		return trf("sessionsMatch", len(sr.shown), len(sr.rows))
 	}
 	if sr.total > len(sr.rows) {
-		if a.ssSort.Get() == 0 {
+		if sr.sort == 0 {
 			return trf("sessionsNewest", len(sr.rows), sr.total)
 		}
 		// The string names the top N only: the total would be an extra

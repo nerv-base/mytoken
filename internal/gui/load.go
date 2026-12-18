@@ -857,8 +857,10 @@ type sessions struct {
 	ready    bool
 	err      string
 	forRange int
-	rows     []query.SessionRow
-	total    int
+	// sort is the sort mode rows were read with (0 newest, 1 tokens, 2 cost).
+	sort  int
+	rows  []query.SessionRow
+	total int
 	// shown indexes rows by the search, as typed when it was computed.
 	shown []int
 	query string
@@ -879,8 +881,9 @@ func (a *App) loadSessions() {
 	}
 	r := a.rangeSel.Peek()
 	f := a.rangeFilter(r)
+	sortMode := a.ssSort.Peek()
 	order := query.SortRecent
-	switch a.ssSort.Peek() {
+	switch sortMode {
 	case 1:
 		order = query.SortTokens
 	case 2:
@@ -895,7 +898,7 @@ func (a *App) loadSessions() {
 				a.ss.Set(cur)
 				return
 			}
-			s := sessions{ready: true, forRange: r, rows: rows, total: total}
+			s := sessions{ready: true, forRange: r, sort: sortMode, rows: rows, total: total}
 			applySessionFilter(&s, a.ssQuery.Peek(), a.ssTool.Peek())
 			a.ss.Set(s)
 		}
@@ -1091,7 +1094,7 @@ func (a *App) startQuotaLogin(id string) {
 			}
 			a.quotaAuthCancel = nil
 			a.quotaAuthBusy.Set("")
-			if key := quotaAuthErrorKey(err, ctxErr); key != "" {
+			if key := quotaAuthErrorKey(err, ctxErr, "quotaAuthFailed"); key != "" {
 				a.quotaAuthErr.Set(tr(key))
 			}
 			if a.d.Quotas != nil {
@@ -1134,7 +1137,7 @@ func (a *App) logoutQuota(id string) {
 			}
 			a.quotaAuthCancel = nil
 			a.quotaAuthBusy.Set("")
-			if key := quotaAuthErrorKey(err, ctxErr); key != "" {
+			if key := quotaAuthErrorKey(err, ctxErr, "quotaSignOutFailed"); key != "" {
 				a.quotaAuthErr.Set(tr(key))
 			}
 			if a.d.Quotas != nil {
@@ -1146,9 +1149,10 @@ func (a *App) logoutQuota(id string) {
 	}()
 }
 
-// quotaAuthErrorKey maps a sign-in error to its interface message key; ""
-// means the attempt was cancelled and stays silent.
-func quotaAuthErrorKey(err, ctxErr error) string {
+// quotaAuthErrorKey maps an auth error to its interface message key, using
+// fallback for other failures; "" means the attempt was cancelled and stays
+// silent.
+func quotaAuthErrorKey(err, ctxErr error, fallback string) string {
 	if err == nil {
 		return ""
 	}
@@ -1164,5 +1168,5 @@ func quotaAuthErrorKey(err, ctxErr error) string {
 	if errors.Is(err, antigravity.ErrNetworkUnreachable) || plan.IsReason(err, plan.ReasonNetwork) {
 		return "quotaAuthNetworkErr"
 	}
-	return "quotaAuthFailed"
+	return fallback
 }

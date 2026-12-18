@@ -104,6 +104,7 @@ type Provider struct {
 	preflightEnabled   bool
 	home               string
 	loginInProgress    atomic.Bool
+	signedOut          atomic.Bool
 }
 
 // New returns the Antigravity provider.
@@ -175,6 +176,9 @@ func (p *Provider) DisplayName() string { return "Antigravity" }
 // Detect reports whether the agy CLI is installed and has been used on this
 // machine. It is local and never runs the CLI.
 func (p *Provider) Detect(context.Context) bool {
+	if p.signedOut.Load() {
+		return false
+	}
 	if _, ok := p.resolveBinary(); !ok {
 		return false
 	}
@@ -207,13 +211,21 @@ func (p *Provider) Fetch(ctx context.Context) (plan.Snapshot, error) {
 	if err != nil {
 		return plan.Snapshot{}, err
 	}
-	return p.snapshot(reply)
+	snap, err := p.snapshot(reply)
+	if err != nil {
+		return plan.Snapshot{}, err
+	}
+	p.signedOut.Store(false)
+	return snap, nil
 }
 
 // preflight proves Google is reachable before the CLI runs. Without a proxy or
 // connection, the CLI would otherwise open a browser and hang in the
 // background.
 func (p *Provider) preflight(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return plan.NewError(plan.ReasonCanceled, err)
+	}
 	if !p.preflightEnabled {
 		return nil
 	}
@@ -232,6 +244,9 @@ func (p *Provider) preflight(ctx context.Context) error {
 		endpoint = DefaultPreflightEndpoint
 	}
 	if _, err := plan.DoJSON(pctx, tp, http.MethodGet, endpoint, nil, nil, 64<<10); err != nil {
+		if ctx.Err() != nil {
+			return plan.NewError(plan.ReasonCanceled, ctx.Err())
+		}
 		return fmt.Errorf("%w: %w", ErrNetworkUnreachable, plan.NewError(plan.ReasonNetwork, err))
 	}
 	return nil
@@ -280,6 +295,7 @@ func (p *Provider) Login(ctx context.Context) error {
 	if _, err := p.snapshot(reply); err != nil {
 		return err
 	}
+	p.signedOut.Store(false)
 	return nil
 }
 
@@ -296,6 +312,7 @@ func (p *Provider) Logout(ctx context.Context) error {
 		}
 		return classifyCommandError(stderr)
 	}
+	p.signedOut.Store(true)
 	return nil
 }
 

@@ -102,14 +102,15 @@ type Service struct {
 	onChange  atomic.Pointer[func([]Snapshot)]
 	tick      time.Duration
 
-	mu      sync.Mutex
-	snaps   map[string]Snapshot
-	status  map[string]*Status
-	backoff map[string]time.Duration
-	next    map[string]time.Time
-	history map[string]*BalanceHistory
-	started bool
-	closed  bool
+	mu        sync.Mutex
+	snaps     map[string]Snapshot
+	status    map[string]*Status
+	backoff   map[string]time.Duration
+	next      map[string]time.Time
+	history   map[string]*BalanceHistory
+	signedOut map[string]bool
+	started   bool
+	closed    bool
 
 	wake chan struct{}
 	stop chan struct{}
@@ -174,6 +175,7 @@ func NewService(opts Options) (*Service, error) {
 		backoff:   make(map[string]time.Duration, len(opts.Providers)),
 		next:      make(map[string]time.Time, len(opts.Providers)),
 		history:   make(map[string]*BalanceHistory, len(opts.Providers)),
+		signedOut: make(map[string]bool, len(opts.Providers)),
 		wake:      make(chan struct{}, 1),
 		stop:      make(chan struct{}),
 		done:      make(chan struct{}),
@@ -352,6 +354,10 @@ func (s *Service) AuthAccounts(ctx context.Context) []AuthAccount {
 	for id, st := range s.status {
 		reasons[id] = st.Reason
 	}
+	signedOut := make(map[string]bool, len(s.signedOut))
+	for id, v := range s.signedOut {
+		signedOut[id] = v
+	}
 	s.mu.Unlock()
 
 	var out []AuthAccount
@@ -361,6 +367,9 @@ func (s *Service) AuthAccounts(ctx context.Context) []AuthAccount {
 			continue
 		}
 		signedIn := ap.SignedIn(ctx)
+		if signedOut[p.ID()] {
+			signedIn = false
+		}
 		switch reasons[p.ID()] {
 		case ReasonUnauthorized, ReasonForbidden, ReasonTokenExpired, ReasonNoCredentials:
 			signedIn = false
@@ -402,6 +411,7 @@ func (s *Service) Login(ctx context.Context, id string) error {
 		return err
 	}
 	s.mu.Lock()
+	delete(s.signedOut, id)
 	delete(s.backoff, id)
 	delete(s.next, id)
 	s.mu.Unlock()
@@ -423,12 +433,15 @@ func (s *Service) Logout(ctx context.Context, id string) error {
 	s.mu.Lock()
 	delete(s.snaps, id)
 	delete(s.backoff, id)
-	delete(s.next, id)
+	s.signedOut[id] = true
+	next := s.now().Add(s.intervalFor(id))
+	s.next[id] = next
 	if st, ok := s.status[id]; ok {
 		st.Detected = false
-		st.Reason = ReasonNone
+		st.Reason = ReasonNoCredentials
 		st.Attempts = 0
 		st.FetchedAt = time.Time{}
+		st.NextAttempt = next
 	}
 	s.mu.Unlock()
 	s.persistRaw(SnapshotKey(id), nil)
@@ -468,6 +481,15 @@ func (s *Service) fetchOne(ctx context.Context, p Provider, force bool) {
 
 	s.mu.Lock()
 	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if !force && s.signedOut[id] {
+		st := s.status[id]
+		st.Detected = false
+		st.Reason = ReasonNoCredentials
+		st.NextAttempt = now.Add(s.intervalFor(id))
+		s.next[id] = st.NextAttempt
 		s.mu.Unlock()
 		return
 	}
@@ -537,6 +559,7 @@ func (s *Service) succeed(id string, attempted time.Time, snap Snapshot) {
 	st.Attempts = 0
 	st.FetchedAt = snap.FetchedAt
 	delete(s.backoff, id)
+	delete(s.signedOut, id)
 	s.mu.Unlock()
 
 	s.persist(snap)

@@ -777,6 +777,107 @@ func TestStartQuotaLoginErrorMapping(t *testing.T) {
 	}
 }
 
+// gatedQuery blocks Sessions until the test releases it, so the state of the
+// page while a sort query is in flight can be inspected.
+type gatedQuery struct {
+	*fakeQuery
+	started chan struct{}
+	release chan struct{}
+}
+
+func (q *gatedQuery) Sessions(_ context.Context, _ query.Filter, sort string, _, _ int) ([]query.SessionRow, int, error) {
+	q.mu.Lock()
+	q.lastSort = sort
+	q.mu.Unlock()
+	q.started <- struct{}{}
+	<-q.release
+	return q.sessions, len(q.sessions), nil
+}
+
+func TestLoadSessionsSortStaysAtomicWhileLoading(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.Local)
+	rows := []query.SessionRow{
+		{SessionMeta: model.SessionMeta{Harness: model.Codex, SessionID: "s1", Title: "alpha", UpdatedAt: now},
+			Tokens: model.Tokens{Input: 100}, CostUSD: 1, Requests: 1},
+		{SessionMeta: model.SessionMeta{Harness: model.ClaudeCode, SessionID: "s2", Title: "beta", UpdatedAt: now},
+			Tokens: model.Tokens{Input: 900}, CostUSD: 9, Requests: 1},
+	}
+	q := &gatedQuery{
+		fakeQuery: &fakeQuery{sessions: rows},
+		started:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	pq := &testPostQueue{}
+	app := New(Deps{
+		Query: q,
+		Now:   func() time.Time { return now },
+		Post:  pq.post,
+	})
+
+	app.ssSort.Set(0)
+	app.loadSessions()
+	<-q.started
+	close(q.release)
+	pq.drain(t, app)
+	if got := app.ss.Peek().sort; got != 0 {
+		t.Fatalf("ss.sort after recent load = %d, want 0", got)
+	}
+
+	q.started = make(chan struct{})
+	q.release = make(chan struct{})
+	app.ssSort.Set(1)
+	if got := app.ss.Peek().sort; got != 0 {
+		t.Fatalf("ss.sort changed before the new query ran: %d, want 0", got)
+	}
+	app.loadSessions()
+	<-q.started
+	// The new query is in flight: the list must still describe the old order.
+	if got := app.ss.Peek().sort; got != 0 {
+		t.Fatalf("ss.sort while query in flight = %d, want 0", got)
+	}
+	q.mu.Lock()
+	requested := q.lastSort
+	q.mu.Unlock()
+	if requested != query.SortTokens {
+		t.Fatalf("requested sort = %q, want %q", requested, query.SortTokens)
+	}
+	close(q.release)
+	pq.drain(t, app)
+	if got := app.ss.Peek().sort; got != 1 {
+		t.Fatalf("ss.sort after token load = %d, want 1", got)
+	}
+}
+
+func TestLogoutQuotaFailureMessage(t *testing.T) {
+	qa := &fakeQuotaAuth{}
+	qa.logout = func(context.Context, string) error { return errors.New("boom") }
+	app, pq := newAuthTestApp(t, qa, nil)
+	app.logoutQuota("antigravity")
+	waitAuth(t, app, pq)
+	if got := app.quotaAuthErr.Peek(); got != tr("quotaSignOutFailed") {
+		t.Fatalf("logout error = %q, want %q", got, tr("quotaSignOutFailed"))
+	}
+	if tr("quotaSignOutFailed") == tr("quotaAuthFailed") {
+		t.Fatal("quotaSignOutFailed and quotaAuthFailed must be distinct messages")
+	}
+
+	started := make(chan struct{})
+	canceled := &fakeQuotaAuth{}
+	canceled.logout = func(ctx context.Context, _ string) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	app2, pq2 := newAuthTestApp(t, canceled, nil)
+	app2.logoutQuota("antigravity")
+	<-started
+	app2.cancelQuotaLogin()
+	waitAuth(t, app2, pq2)
+	if got := app2.quotaAuthErr.Peek(); got != "" {
+		t.Fatalf("canceled logout error = %q, want empty", got)
+	}
+}
+
 func TestLogoutQuota(t *testing.T) {
 	qa := &fakeQuotaAuth{}
 	quotasCalls := 0
